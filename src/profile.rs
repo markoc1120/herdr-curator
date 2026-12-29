@@ -94,6 +94,15 @@ impl Profile {
         self.home.join("mods").join(id)
     }
 
+    /// The text of the settings an installer may edit: shortcuts, layouts and settings.json.
+    pub fn settings(&self) -> Result<BTreeMap<String, String>> {
+        let mut names = vec!["keys.json".to_owned(), "settings.json".to_owned()];
+        for entry in fs::read_dir(self.home.join("layouts"))? {
+            names.push(format!("layouts/{}", entry?.file_name().to_string_lossy()));
+        }
+        Ok(names.into_iter().filter_map(|n| Some((n.clone(), fs::read_to_string(self.home.join(n)).ok()?))).collect())
+    }
+
     /// Whether an installed mod has a view, and its mod.json.
     pub fn entry_point(&self, id: &str) -> (bool, Value) {
         let dir = self.mod_dir(id);

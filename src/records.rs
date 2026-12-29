@@ -29,10 +29,17 @@ pub struct Entry {
     #[serde(rename = "ref")]
     pub reference: Option<String>,
     pub mods: Option<Vec<String>>,
+    /// The author's own installer: a shell command, run in a copy of the repository.
+    pub install: Option<String>,
 }
 
 impl Entry {
     pub fn origin(&self) -> Result<Source> {
+        if self.install.is_some() {
+            let plain = self.source.is_some() && self.subdir.is_empty();
+            let named = self.mods.as_ref().is_some_and(|mods| !mods.is_empty());
+            ensure!(plain && named, "a [[plugin]] with install needs source and mods, and has no subdir");
+        }
         match (&self.source, &self.path) {
             (Some(source), None) => {
                 ensure!(!source.starts_with(['/', '.', '~']), "{source}: write a local folder as path = \"...\"");
@@ -82,6 +89,9 @@ pub struct Installed {
     pub path: String,
     pub commit: String,
     pub files: BTreeMap<String, String>,
+    /// The installer that made this mod. Its files are not Curator's: `path` and `files` are empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
     /// Shortcuts Curator added to keys.json.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<Key>,

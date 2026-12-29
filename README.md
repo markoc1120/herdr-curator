@@ -31,6 +31,22 @@ If a mod is already installed, `add` finds the upstream commit it matches and ma
 
 `sync` makes the profile match `plugins.toml` and `plugins.lock`: it installs missing mods, moves the others to their locked commits and offers to remove mods you no longer list.
 
+## Mods with their own installer
+
+Some mods need a program or a service, so their author wrote an installer. Add those to `plugins.toml` by hand, with the command to run in a copy of the repository and the mods it installs:
+
+```toml
+[[plugin]]
+source = "ChmaraX/herdr-nvim"
+ref = "v1.4.0"
+mods = ["herdr-nvim", "herdr-nvim-header"]
+install = "sh install.sh --app --version v1.4.0"
+```
+
+`sync` shows the command and the script, and runs it only after you approve. It runs again if a mod is missing or the command changes. For a newer version, change `ref` and the command, then run `update herdr-nvim`.
+
+The script comes from the locked commit, but it can download anything, so pin its version too if it lets you. Curator tells you which layouts and shortcuts it changed, but cannot undo an installer. `remove` only stops managing the mods; uninstall them as their author describes.
+
 ## Shortcuts
 
 Packages can suggest shortcuts in a `keys.json`. Curator shows them all and asks before it adds the free ones to yours. It never replaces a shortcut, and it skips ones that do not run the mod or that terminal programs need, such as `ctrl-l`. Removing a mod takes out only the shortcuts Curator added.
@@ -68,7 +84,7 @@ mods = ["my-mod"]
 
 ## Limits
 
-- Curator installs mod folders and shortcuts only. Helpers and layouts stay manual.
+- Without an installer of its own, a mod gets only its folder and shortcuts. Helpers and layouts stay manual.
 - It refuses mods that contain symlinks or submodules.
 - Herdr docks a mod only the first time it sees it. After you remove and add one again, place it yourself.
 - If a pane still shows a mod you removed, close that pane.

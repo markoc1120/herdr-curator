@@ -816,3 +816,112 @@ fn hand_written_config_keeps_its_comments_order_and_symlink() {
     assert!(left.ends_with("\n# later\n[[plugin]]\nsource = \"o/r\"\n"), "{left}");
     assert!(world.path("x/config/herdr-curator/plugins.toml").is_symlink());
 }
+
+const INSTALLER: &str = r#"#!/bin/sh
+echo "noise from the installer"
+[ "$1" = --fail ] && { echo "no network" >&2; exit 3; }
+[ -f README.md ] || exit 9
+echo "$1" >> "$CHECK_LOG"
+mkdir -p "$HERDR_APP_HOME/mods/native/bin"
+echo built > "$HERDR_APP_HOME/mods/native/bin/program"
+[ "$1" = --partial ] || echo "generated $1" > "$HERDR_APP_HOME/mods/native/main.js"
+echo '{"edited": true}' > "$HERDR_APP_HOME/layouts/mine.json"
+"#;
+
+impl World {
+    fn installer(&self, args: &str, more: &str) {
+        let source = self.repo();
+        let toml = format!("[[plugin]]\nsource = \"{source}\"\nmods = [\"native\"]\ninstall = \"sh setup.sh {args}\"\n{more}");
+        write(&self.path("x/config/herdr-curator/plugins.toml"), &toml);
+    }
+}
+
+#[test]
+fn an_installer_runs_only_after_approval_and_only_when_needed() {
+    let world = World::new();
+    let first = world.commit(&[("setup.sh", INSTALLER), ("README.md", "one")]);
+    world.installer("v1", "");
+    let before = world.state();
+    let text = world.run("n\n", &["sync"]).ok();
+    for shown in ["sh setup.sh v1", &first, "cannot undo it", "setup.sh"] {
+        assert!(text.contains(shown), "{shown}:\n{text}");
+    }
+    assert_eq!(world.state(), before);
+
+    let text = world.run("y\n", &["sync"]).ok();
+    assert!(text.contains("The installer changed layouts/mine.json."), "{text}");
+    assert_eq!(world.list("a", "x")["native"]["state"], "installer");
+    assert!(world.run("", &["sync"]).ok().contains("Every mod in plugins.toml is installed."));
+
+    // Another commit alone changes nothing until the user updates; then the review compares.
+    let second = world.commit(&[("setup.sh", &format!("{INSTALLER}# newer\n"))]);
+    world.run("", &["sync"]).ok();
+    assert_eq!(world.read("checks"), "v1\n");
+    let text = world.run("y\n", &["update"]).ok();
+    assert!(text.contains(&format!("diff {first} {second}")) && text.contains("changed      setup.sh"), "{text}");
+    assert!(world.run("", &["update", "native"]).ok().contains("native is up to date."));
+
+    // A changed command, or a missing mod, runs it again.
+    world.installer("v2", "");
+    world.run("y\n", &["sync"]).ok();
+    fs::remove_dir_all(world.path("a/mods/native")).unwrap();
+    world.run("y\n", &["sync"]).ok();
+    assert_eq!(world.read("checks"), "v1\nv1\nv2\nv2\n");
+
+    // Another profile gets the locked commit, not the newest.
+    world.commit(&[("setup.sh", "exit 1\n")]);
+    world.profile("b");
+    world.run_in("b", "x", "y\n", &["sync"]).ok();
+    assert!(world.path("b/mods/native/bin/program").exists());
+}
+
+#[test]
+fn a_failed_installer_is_not_recorded() {
+    let world = World::new();
+    world.commit(&[("setup.sh", INSTALLER), ("README.md", "one")]);
+    for (args, why) in [("--fail", "exit status: 3"), ("--partial", "there is no mods/native")] {
+        world.installer(args, "");
+        world.run("y\n", &["sync"]).fails(why);
+        assert!(!world.path("x/config/herdr-curator/plugins.lock").exists());
+    }
+}
+
+#[test]
+fn an_installer_keeps_the_panels_json_clean() {
+    let world = World::new();
+    world.commit(&[("setup.sh", INSTALLER), ("README.md", "one")]);
+    world.installer("--fail", "");
+    let digest = world.json(&["sync"])["review"]["digest"].as_str().unwrap().to_owned();
+    assert!(!world.path("checks").exists());
+    let report = world.json(&["sync", "--approve", &digest]);
+    assert!(report["errors"][0].as_str().unwrap().contains("no network"), "{report}");
+}
+
+#[test]
+fn removing_forgets_an_installer_and_deletes_nothing() {
+    let world = World::new();
+    world.commit(&[("setup.sh", INSTALLER), ("README.md", "one")]);
+    world.installer("v1", "");
+    world.run("y\n", &["sync"]).ok();
+    world.run("y\n", &["remove", "native"]).ok();
+    assert!(world.path("a/mods/native/main.js").exists());
+    assert_eq!(world.list("a", "x")["native"]["state"], "unmanaged");
+    assert!(!world.read("x/config/herdr-curator/plugins.toml").contains("native"));
+}
+
+#[test]
+fn an_installer_and_curator_do_not_share_a_mod() {
+    let world = World::new();
+    world.demo("one");
+    world.commit(&[("setup.sh", INSTALLER)]);
+    world.run("y\n", &["add", &world.repo()]).ok();
+    let before = world.state();
+    let toml = world.read("x/config/herdr-curator/plugins.toml") + "install = \"sh setup.sh v1\"\n";
+    write(&world.path("x/config/herdr-curator/plugins.toml"), &toml);
+    world.run("y\n", &["sync"]).fails("Curator installed demo itself");
+    write(&world.path("x/config/herdr-curator/plugins.toml"), &before[&world.path("x/config/herdr-curator/plugins.toml")]);
+    assert_eq!(world.state(), before);
+
+    world.installer("v1", "subdir = \"mods\"\n");
+    world.run("", &["list"]).fails("needs source and mods, and has no subdir");
+}

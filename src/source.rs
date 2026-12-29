@@ -209,7 +209,7 @@ pub fn hash_files(dir: &Path, files: &[String]) -> Result<Vec<String>> {
     Ok(hashes)
 }
 
-/// A bare clone in the cache, or snapshots of a local folder. Nothing from it is ever checked out or run.
+/// A bare clone in the cache, or snapshots of a local folder. Git never checks it out or runs its hooks.
 pub struct Repo {
     dir: PathBuf,
     pub source: Source,
@@ -491,6 +491,16 @@ impl Repo {
         let _ = writer.join();
         child.wait()?;
         Ok(contents)
+    }
+
+    /// Writes a whole commit into `dest`, for an installer to run in.
+    pub fn extract_all(&self, commit: &str, dest: &Path) -> Result<()> {
+        fs::create_dir_all(dest)?;
+        let tar = dest.with_extension("tar");
+        output(self.git().args(["archive", "--format=tar", "-o"]).arg(&tar).arg(commit))?;
+        let unpacked = Command::new("tar").arg("-xf").arg(&tar).arg("-C").arg(dest).status().context("cannot run tar")?;
+        ensure!(unpacked.success(), "cannot unpack {}", self.source.name);
+        Ok(fs::remove_file(tar)?)
     }
 
     /// Writes a validated mod's files into `dest`, which must not exist yet.

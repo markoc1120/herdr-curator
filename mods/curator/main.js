@@ -346,7 +346,7 @@ export default class Curator extends View {
   }
 
   list(t) {
-    const color = { managed: t.done, edited: t.blocked, missing: t.blocked, unmanaged: t.dim };
+    const color = { managed: t.done, installer: t.done, edited: t.blocked, missing: t.blocked, unmanaged: t.dim };
     const rows = this.rows.map((row, i) =>
       this.row(t, `mod-${row.id}`, i)
         .child(div().w(180).flex_none().truncate().font_medium().child(row.id))

@@ -10,10 +10,11 @@ use keys::Key;
 use profile::{Edit, Profile, diff, scan};
 use records::{Entry, Installed, Records};
 use serde_json::{Value, json};
-use source::{BUILTIN, Mod, Repo, Source, clean_subdir, is_snapshot, is_under};
+use source::{BUILTIN, Mod, Repo, Source, clean_subdir, is_snapshot, is_under, valid_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use ui::{Choice, Details, Review, Ui, Unanswered};
 
 /// A plugin manager for Herdr App
@@ -454,6 +455,7 @@ impl App {
             path: found.path.clone(),
             commit: commit.clone(),
             files: found.blobs(),
+            install: None,
             keys: self.records.installed().get(id).map(|m| m.keys.clone()).unwrap_or_default(),
         };
         if let Action::TakeOver = action {
@@ -530,7 +532,8 @@ impl App {
         if targets.is_empty() {
             chosen = self.records.installed().clone();
         }
-        let mut problems = 0;
+        let (theirs, chosen): (BTreeMap<_, _>, BTreeMap<_, _>) = chosen.into_iter().partition(|(_, m)| m.install.is_some());
+        let (_, mut problems) = self.run_installers(ui, |id| theirs.contains_key(id), true)?;
         let mut repos: BTreeMap<String, Repo> = BTreeMap::new();
         let mut newest = BTreeMap::new();
         let mut changes = vec![];
@@ -593,10 +596,12 @@ impl App {
                 ui.fail(format!("{error:#}"));
             }
         }
+        let (ran, failed) = self.run_installers(ui, |_| true, false)?;
+        problems += failed;
         let mut repos: BTreeMap<String, Repo> = BTreeMap::new();
         let mut wanted = vec![];
         let mut declared = BTreeSet::new();
-        for entry in self.records.entries().to_vec() {
+        for entry in self.records.entries().iter().filter(|e| e.install.is_none()).cloned().collect::<Vec<_>>() {
             let source = entry.origin()?;
             match self.resolve(&entry, &source, &mut repos) {
                 Ok(found) => {
@@ -636,12 +641,140 @@ impl App {
                 }
             }
         }
-        if items.is_empty() && problems == 0 {
+        if items.is_empty() && problems == 0 && ran == 0 {
             ui.say("Every mod in plugins.toml is installed.".to_owned());
         }
         problems += self.review_and_apply(ui, items)?;
         ensure!(problems == 0, "{problems} not in sync");
         Ok(())
+    }
+
+    /// Runs the installers in plugins.toml that this profile needs, or with `newest` the ones with a
+    /// newer version, each after its own review. Returns how many it reviewed and how many failed.
+    fn run_installers(&mut self, ui: &mut Ui, chosen: impl Fn(&str) -> bool, newest: bool) -> Result<(usize, usize)> {
+        let (mut reviewed, mut failed) = (0, 0);
+        for entry in self.records.entries().to_vec() {
+            let (Some(command), Some(ids)) = (&entry.install, &entry.mods) else { continue };
+            if !ids.iter().any(|id| chosen(id)) {
+                continue;
+            }
+            match self.run_installer(ui, &entry, command, ids, newest) {
+                Ok(true) => reviewed += 1,
+                Ok(false) if newest => ui.say(format!("{} is up to date.", ids.join(", "))),
+                Ok(false) => {}
+                Err(error) if error.is::<Unanswered>() => return Err(error),
+                Err(error) => {
+                    failed += 1;
+                    ui.fail(format!("{}: {error:#}", ids.join(", ")));
+                }
+            }
+        }
+        Ok((reviewed, failed))
+    }
+
+    /// Runs one installer if its mods are missing, or came from another commit or command. Curator
+    /// records only that it ran: what an installer changes is not Curator's to undo.
+    fn run_installer(&mut self, ui: &mut Ui, entry: &Entry, command: &str, ids: &[String], newest: bool) -> Result<bool> {
+        let source = entry.origin()?;
+        for id in ids {
+            ensure!(valid_name(id), "{id:?} is not a mod name");
+            ensure!(!self.profile.is_shipped(id), "{id} is one of Herdr's own mods");
+            if let Some(other) = self.records.other_source(id, &source.name) {
+                bail!("{id} already comes from {other}; remove that one first");
+            }
+            let own = self.records.installed().get(id).is_some_and(|m| m.install.is_none());
+            ensure!(!own, "Curator installed {id} itself; remove it before you use an installer");
+        }
+        let repo = Repo::open(&source, &self.cache)?;
+        let lock = self.records.locked().iter().find(|l| ids.contains(&l.id) && l.path.is_empty());
+        let commit = match lock {
+            Some(lock) if !newest => {
+                repo.require(&lock.commit)?;
+                lock.commit.clone()
+            }
+            _ => repo.latest(entry.reference.as_deref())?.commit,
+        };
+        let home = self.profile.home.clone();
+        let present = |id: &String| ["main.js", "link.js"].iter().any(|f| home.join("mods").join(id).join(f).is_file());
+        let ran = |id: &String| {
+            let installed = self.records.installed().get(id);
+            installed.is_some_and(|m| m.commit == commit && m.install.as_deref() == Some(command))
+        };
+        if ids.iter().all(|id| present(id) && ran(id)) {
+            return Ok(false);
+        }
+
+        let stage = self.cache.join("stage");
+        let _ = fs::remove_dir_all(&stage);
+        let work = stage.join(&ids[0]);
+        repo.extract_all(&commit, &work)?;
+        let mut facts = vec![
+            ("Source", source.name.clone()),
+            ("Commit", commit.clone()),
+            ("Runs", command.escape_debug().to_string()),
+            ("Mods", ids.join(", ")),
+            ("Careful", "it can change anything you can, and Curator cannot undo it".to_owned()),
+        ];
+        facts.extend(source.page(&commit, "").map(|page| ("Instructions", page)));
+        let tree = repo.files(&commit, "")?;
+        let scripts = tree.files.iter().filter(|f| command.split_whitespace().any(|w| w.trim_start_matches("./") == f.path));
+        let old = ids.iter().find_map(|id| self.records.installed().get(id));
+        let old = old.filter(|old| old.commit != commit && repo.require(&old.commit).is_ok());
+        let files = match old {
+            Some(old) => {
+                facts.push(("Replaces", old.commit.clone()));
+                let before = repo.files(&old.commit, "")?.blobs();
+                scripts.filter(|f| before.get(&f.path) != Some(&f.blob)).map(|f| ("changed", f.path.clone())).collect()
+            }
+            None => scripts.map(|f| ("", f.path.clone())).collect(),
+        };
+        let details = Details {
+            id: ids[0].clone(),
+            title: format!("Run the installer of {}", source.name),
+            facts,
+            files,
+            inspect: Some(work.display().to_string()),
+            compare: old.map(|old| repo.diff_command(&old.commit, &commit, ".")),
+        };
+        // An unanswered review keeps its staged files, so the panel can show them.
+        if !ui.approve(Review { question: "Approve and run it?", mods: vec![details], shortcuts: vec![] })? {
+            fs::remove_dir_all(&stage)?;
+            return Ok(true);
+        }
+
+        let before = self.profile.settings()?;
+        let mut run = Command::new("sh");
+        run.args(["-c", command]).current_dir(&work).env("HERDR_APP_HOME", &home);
+        let (status, output) = if ui.json {
+            let out = run.stdin(Stdio::null()).output()?;
+            (out.status, String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned())
+        } else {
+            (run.status()?, String::new())
+        };
+        let _ = fs::remove_dir_all(&stage);
+        let after = self.profile.settings()?;
+        let edited: Vec<_> = after.iter().filter(|(name, text)| before.get(*name) != Some(text)).map(|(n, _)| n.as_str()).collect();
+        if !edited.is_empty() {
+            ui.say(format!("The installer changed {}.", edited.join(", ")));
+        }
+        let last: Vec<_> = output.trim().lines().rev().take(5).collect();
+        let last = last.into_iter().rev().collect::<Vec<_>>().join("\n");
+        ensure!(status.success(), "the installer failed ({status}) and may have changed some things. {last}");
+        let absent: Vec<_> = ids.iter().filter(|id| !present(id)).cloned().collect();
+        ensure!(absent.is_empty(), "the installer finished, but there is no mods/{}. {last}", absent.join(", mods/"));
+        for id in ids {
+            let installed = Installed {
+                source: source.name.clone(),
+                path: String::new(),
+                commit: commit.clone(),
+                files: BTreeMap::new(),
+                install: Some(command.to_owned()),
+                keys: vec![],
+            };
+            self.records.add(id, installed, "", entry.reference.as_deref())?;
+        }
+        ui.say(format!("{}: installed by its own installer at {}.", ids.join(", "), short(&commit)));
+        Ok(true)
     }
 
     /// The mods an entry asks for, at their locked commits or, for new ones and folders, the newest.
@@ -662,6 +795,7 @@ impl App {
         let repo = &repos[name];
         let mut found = vec![];
         for lock in &locked {
+            ensure!(!lock.path.is_empty(), "{} has its own installer; put `install` back, or remove it first", lock.id);
             repo.require(&lock.commit)?;
             let (mods, _) = repo.discover(&lock.commit, &lock.path)?;
             let locked = mods.into_iter().find(|m| m.path == lock.path && m.id == lock.id);
@@ -685,6 +819,7 @@ impl App {
             let dir = self.profile.mod_dir(&id);
             let (state, edits) = match installed {
                 Some(_) if !dir.exists() => ("missing", String::new()),
+                Some(mod_) if mod_.install.is_some() => ("installer", String::new()),
                 Some(mod_) => match diff(&scan(&dir)?, &mod_.files) {
                     d if d.matches() => ("managed", String::new()),
                     d => ("edited", d.edits()),
@@ -726,6 +861,9 @@ impl App {
         let Some(installed) = self.records.installed().get(id).cloned() else {
             bail!("Curator does not manage {id}");
         };
+        if installed.install.is_some() {
+            return self.forget(ui, id, &installed);
+        }
         let dir = self.profile.mod_dir(id);
         ensure!(!dir.is_symlink(), "{} is a link; Curator leaves it alone", dir.display());
         let look = || -> Result<_> {
@@ -810,6 +948,24 @@ impl App {
         }
         // `herdr-app ls` leaves out mod panes, so Curator cannot check for one.
         ui.say(format!("{id}: removed. If a pane still shows it, close that pane."));
+        Ok(())
+    }
+
+    /// Stops managing what an installer made. Only that installer knows what it changed.
+    fn forget(&mut self, ui: &mut Ui, id: &str, installed: &Installed) -> Result<()> {
+        let entry = self.records.entry(id, &installed.source, "").and_then(|e| e.mods.clone());
+        let mut ids = entry.unwrap_or_else(|| vec![id.to_owned()]);
+        ids.retain(|id| self.records.installed().contains_key(id));
+        let mut facts = vec![("Keeps", format!("everything the installer made, also mods/{}", ids.join(", mods/")))];
+        let page = Source::parse(&installed.source)?.0.page(&installed.commit, "");
+        facts.extend(page.map(|page| ("Uninstall", format!("as its author describes: {page}"))));
+        let details = Details { id: id.to_owned(), title: format!("Stop managing {}", ids.join(", ")), facts, ..Details::default() };
+        if ui.approve(Review { question: "Forget it?", mods: vec![details], shortcuts: vec![] })? {
+            for id in &ids {
+                self.records.remove(id)?;
+            }
+            ui.say(format!("{}: no longer managed. The files are still there.", ids.join(", ")));
+        }
         Ok(())
     }
 }
