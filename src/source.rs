@@ -1,5 +1,6 @@
-//! Git sources: where a mod comes from and what a commit contains.
+//! Where a mod comes from, and what one commit of it contains.
 
+use crate::keys::{self, Key};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,7 +15,7 @@ pub const GENERATED: [&str; 2] = ["gpui-kit.d.ts", "jsconfig.json"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source {
-    /// How plugins.toml spells it: `owner/repo`, or the absolute path of a local Git repository.
+    /// `owner/repo`, a `file://` URL, or the absolute path of a local folder.
     pub name: String,
     pub url: String,
 }
@@ -23,13 +24,11 @@ impl Source {
     /// Also returns the `REF/PATH` part of a GitHub `/tree/` URL.
     pub fn parse(input: &str) -> Result<(Source, Option<String>)> {
         if input.starts_with(['/', '.', '~']) {
-            let path = match input.strip_prefix("~/") {
-                Some(rest) => std::env::home_dir().context("HOME is not set")?.join(rest),
-                None => PathBuf::from(input),
-            };
-            let path = fs::canonicalize(&path).with_context(|| format!("cannot open {input}"))?;
-            let name = path.to_str().context("the path is not UTF-8")?.to_owned();
-            return Ok((Source { url: name.clone(), name }, None));
+            let path = fs::canonicalize(expand(input)?).with_context(|| format!("cannot open {input}"))?;
+            return Ok((Source::folder(path.to_str().context("the path is not UTF-8")?)?, None));
+        }
+        if input.starts_with("file:///") {
+            return Ok((Source { name: input.to_owned(), url: input.to_owned() }, None));
         }
         let rest = input
             .strip_prefix("https://")
@@ -42,7 +41,7 @@ impl Source {
         let repo = repo.strip_suffix(".git").unwrap_or(repo);
         ensure!(
             valid_name(owner) && valid_name(repo),
-            "{input:?} is not owner/repo, a GitHub HTTPS URL or a path to a local Git repository"
+            "{input:?} is not owner/repo, a GitHub HTTPS URL or a path to a local folder"
         );
         let tree = match (parts.next(), parts.next()) {
             (None, _) => None,
@@ -53,10 +52,29 @@ impl Source {
         Ok((Source { url: format!("https://github.com/{name}"), name }, tree))
     }
 
+    /// A folder on this machine, used as it is now. It does not have to exist yet.
+    pub fn folder(path: &str) -> Result<Source> {
+        let path: PathBuf = expand(path)?.components().collect();
+        ensure!(path.is_absolute(), "{path:?}: use an absolute path or ~/");
+        let name = path.to_str().context("the path is not UTF-8")?.to_owned();
+        Ok(Source { url: name.clone(), name })
+    }
+
+    pub fn is_folder(&self) -> bool {
+        self.name.starts_with('/')
+    }
+
     /// A page with the author's instructions, if there is one.
     pub fn page(&self, commit: &str, path: &str) -> Option<String> {
         self.url.starts_with("https://").then(|| format!("{}/tree/{commit}/{path}", self.url))
     }
+}
+
+fn expand(path: &str) -> Result<PathBuf> {
+    Ok(match path.strip_prefix("~/") {
+        Some(rest) => std::env::home_dir().context("HOME is not set")?.join(rest),
+        None => PathBuf::from(path),
+    })
 }
 
 /// Letters, digits, `-`, `_` and `.`, and never a hidden or option-like name.
@@ -169,7 +187,7 @@ pub fn hash_files(dir: &Path, files: &[String]) -> Result<Vec<String>> {
     Ok(hashes)
 }
 
-/// A bare clone in the cache. Nothing from it is ever checked out or run.
+/// A bare clone in the cache, or snapshots of a local folder. Nothing from it is ever checked out or run.
 pub struct Repo {
     dir: PathBuf,
     pub source: Source,
@@ -193,8 +211,15 @@ impl Repo {
             let partial = dir.with_extension("partial");
             let _ = fs::remove_dir_all(&partial);
             fs::create_dir_all(cache.join("repos"))?;
-            output(git().args(["clone", "--quiet", "--bare", "--", &source.url]).arg(&partial))
-                .with_context(|| format!("cannot fetch {}", source.name))?;
+            if source.is_folder() {
+                output(git().args(["init", "--quiet", "--bare", "--object-format=sha1"]).arg(&partial))?;
+                // Snapshots hold the exact bytes on disk: no line ending changes, no filter programs.
+                fs::create_dir_all(partial.join("info"))?;
+                fs::write(partial.join("info/attributes"), "* -text -filter -ident -working-tree-encoding\n")?;
+            } else {
+                output(git().args(["clone", "--quiet", "--bare", "--", &source.url]).arg(&partial))
+                    .with_context(|| format!("cannot fetch {}", source.name))?;
+            }
             fs::rename(&partial, &dir)?;
         }
         Ok(Repo { dir, source: source.clone() })
@@ -206,7 +231,33 @@ impl Repo {
         git
     }
 
-    pub fn fetch(&self) -> Result<()> {
+    /// A commit of the folder as it is now, leaving out what its .gitignore does. The folder's own
+    /// Git repository is not used or changed. The same files always give the same commit.
+    fn snapshot(&self) -> Result<String> {
+        let folder = &self.source.url;
+        ensure!(Path::new(folder).is_dir(), "{folder} is not a folder on this machine");
+        // Only a killed run leaves this behind; Curator never runs twice at once.
+        let _ = fs::remove_file(self.dir.join("index.lock"));
+        let mut add = self.git();
+        output(add.args(["--work-tree", folder, "-c", "core.fsmonitor=false", "add", "--all", "--", "."]).current_dir(folder))
+            .with_context(|| format!("cannot read {folder}"))?;
+        let tree = String::from_utf8(output(self.git().arg("write-tree"))?)?;
+        let mut commit = self.git();
+        for who in ["AUTHOR", "COMMITTER"] {
+            commit.env(format!("GIT_{who}_NAME"), "curator").env(format!("GIT_{who}_EMAIL"), "curator");
+            commit.env(format!("GIT_{who}_DATE"), "@0 +0000");
+        }
+        let commit = output(commit.args(["commit-tree", tree.trim(), "-m", "snapshot"]))?;
+        Ok(String::from_utf8(commit)?.trim().to_owned())
+    }
+
+    /// A command that prints what changed in one folder between two commits.
+    pub fn diff_command(&self, from: &str, to: &str, path: &str) -> String {
+        let quote = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
+        format!("git --git-dir {} diff {from} {to} -- {}", quote(&self.dir.to_string_lossy()), quote(path))
+    }
+
+    fn fetch(&self) -> Result<()> {
         let refs = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"];
         output(self.git().args(["fetch", "--quiet", "--prune", "--", &self.source.url]).args(refs))
             .with_context(|| format!("cannot fetch {}", self.source.name))?;
@@ -228,6 +279,10 @@ impl Repo {
 
     /// Makes a locked commit available, fetching only when the cache lacks it.
     pub fn require(&self, commit: &str) -> Result<()> {
+        if self.source.is_folder() {
+            ensure!(self.commit(commit).is_some(), "that snapshot of {} is gone", self.source.name);
+            return Ok(());
+        }
         if self.commit(commit).is_none() {
             self.fetch()?;
         }
@@ -239,10 +294,13 @@ impl Repo {
         Ok(())
     }
 
-    /// The newest commit of `reference`, or of the default branch.
+    /// The newest commit of `reference`, or of the default branch. For a folder, its current files.
     pub fn latest(&self, reference: Option<&str>) -> Result<Resolved> {
-        self.fetch()?;
         let subdir = String::new();
+        if self.source.is_folder() {
+            return Ok(Resolved { commit: self.snapshot()?, reference: None, subdir });
+        }
+        self.fetch()?;
         if let Some(name) = reference {
             let commit = self.named(name).with_context(|| format!("{} has no {name:?}", self.source.name))?;
             return Ok(Resolved { commit, reference: Some(name.to_owned()), subdir });
@@ -365,21 +423,14 @@ impl Repo {
         Ok(best.map(|(_, commit, found)| (commit, found)))
     }
 
-    /// The package's suggested keys, as `key → action` lines.
-    pub fn suggested_keys(&self, commit: &str, package: &str) -> Result<Vec<String>> {
+    /// The shortcuts in the package's keys.json.
+    pub fn suggested_keys(&self, commit: &str, package: &str) -> Result<Vec<Key>> {
         let path = if package.is_empty() { "keys.json".to_owned() } else { format!("{package}/keys.json") };
         let Some(file) = self.tree(commit, &path)?.into_iter().find(|f| f.path == path) else {
             return Ok(vec![]);
         };
-        let keys: serde_json::Value = serde_json::from_slice(&self.read(&[&file.blob])?[0]).unwrap_or_default();
-        let sections = keys.as_object().into_iter().flatten();
-        Ok(sections
-            .flat_map(|(section, keys)| keys.as_object().into_iter().flatten().map(move |k| (section, k)))
-            .filter_map(|(section, (key, action))| {
-                let line = format!("{key} → {} ({section})", action.as_str()?);
-                (!line.contains(char::is_control)).then_some(line)
-            })
-            .collect())
+        let keys = serde_json::from_slice(&self.read(&[&file.blob])?[0]).unwrap_or_default();
+        Ok(keys::parse(&keys).into_iter().filter(|key| !key.to_string().contains(char::is_control)).collect())
     }
 
     fn read(&self, blobs: &[&str]) -> Result<Vec<Vec<u8>>> {
@@ -441,6 +492,8 @@ mod tests {
             parse("https://github.com/o/r/tree/feat/x/herdr/a").unwrap(),
             ("o/r".into(), Some("feat/x/herdr/a".into()))
         );
+        assert_eq!(parse("file:///srv/repo").unwrap(), ("file:///srv/repo".into(), None));
+        assert_eq!(Source::folder("/srv/repo/").unwrap().name, "/srv/repo");
         for input in ["o", "", "-o/r", "https://gitlab.com/o/r", "https://github.com/o/r/blob/main/x.js", "ext::sh -c x"] {
             assert!(parse(input).is_err(), "{input}");
         }

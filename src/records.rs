@@ -1,7 +1,8 @@
 //! What Curator remembers: the portable plugins.toml and plugins.lock, and this profile's receipt.
 
+use crate::keys::Key;
 use crate::source::{Source, is_under};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -20,7 +21,9 @@ struct Config {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
-    pub source: String,
+    source: Option<String>,
+    /// A folder on this machine instead of a Git source.
+    path: Option<String>,
     #[serde(default)]
     pub subdir: String,
     #[serde(rename = "ref")]
@@ -29,9 +32,25 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub fn origin(&self) -> Result<Source> {
+        match (&self.source, &self.path) {
+            (Some(source), None) => {
+                ensure!(!source.starts_with(['/', '.', '~']), "{source}: write a local folder as path = \"...\"");
+                let (source, tree) = Source::parse(source)?;
+                ensure!(tree.is_none(), "{}: use subdir and ref instead of a /tree/ URL", source.name);
+                Ok(source)
+            }
+            (None, Some(path)) => {
+                ensure!(self.reference.is_none(), "{path}: a local folder has no ref");
+                Source::folder(path)
+            }
+            _ => bail!("each [[plugin]] needs either source or path"),
+        }
+    }
+
     /// Whether this entry is the one that asked for a mod.
     fn covers(&self, id: &str, source: &str, path: &str) -> bool {
-        Source::parse(&self.source).map_or(self.source == source, |(s, _)| s.name == source)
+        self.origin().is_ok_and(|s| s.name == source)
             && is_under(path, self.subdir.trim_matches('/'))
             && self.mods.as_ref().is_none_or(|mods| mods.iter().any(|m| m == id))
     }
@@ -63,6 +82,9 @@ pub struct Installed {
     pub path: String,
     pub commit: String,
     pub files: BTreeMap<String, String>,
+    /// Shortcuts Curator added to keys.json.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<Key>,
 }
 
 struct Document {
@@ -102,7 +124,10 @@ impl Records {
         ];
         let at = |i: usize| format!("cannot read {}", documents[i].path.display());
         let config_doc: DocumentMut = documents[0].text().parse().with_context(|| at(0))?;
-        let config = toml_edit::de::from_str(documents[0].text()).with_context(|| at(0))?;
+        let config: Config = toml_edit::de::from_str(documents[0].text()).with_context(|| at(0))?;
+        for entry in &config.plugin {
+            entry.origin().with_context(|| at(0))?;
+        }
         let lock = toml_edit::de::from_str(documents[1].text()).with_context(|| at(1))?;
         let receipt = match &documents[2].saved {
             Some(text) => serde_json::from_str(text).with_context(|| at(2))?,
@@ -123,8 +148,9 @@ impl Records {
         &self.receipt.mods
     }
 
-    pub fn declares(&self, id: &str, source: &str, path: &str) -> bool {
-        self.config.plugin.iter().any(|e| e.covers(id, source, path))
+    /// The entry in plugins.toml that asks for this mod.
+    pub fn entry(&self, id: &str, source: &str, path: &str) -> Option<&Entry> {
+        self.config.plugin.iter().find(|e| e.covers(id, source, path))
     }
 
     /// The source plugins.toml or plugins.lock already uses for this id, if it is another one.
@@ -134,25 +160,27 @@ impl Records {
 
     /// Records an installed mod everywhere, adding it to plugins.toml unless an entry covers it.
     pub fn add(&mut self, id: &str, mod_: Installed, subdir: &str, reference: Option<&str>) -> Result<()> {
-        if !self.declares(id, &mod_.source, &mod_.path) {
+        if self.entry(id, &mod_.source, &mod_.path).is_none() {
             self.declare(id, &mod_.source, subdir, reference)?;
         }
-        let locked = Locked {
-            id: id.to_owned(),
-            source: mod_.source.clone(),
-            path: mod_.path.clone(),
-            commit: mod_.commit.clone(),
-        };
         self.lock.mods.retain(|l| l.id != id);
-        self.lock.mods.push(locked);
-        self.lock.mods.sort_by(|a, b| a.id.cmp(&b.id));
+        // Another machine cannot fetch a snapshot of a local folder, so there is nothing to lock.
+        if !mod_.source.starts_with('/') {
+            self.lock.mods.push(Locked {
+                id: id.to_owned(),
+                source: mod_.source.clone(),
+                path: mod_.path.clone(),
+                commit: mod_.commit.clone(),
+            });
+            self.lock.mods.sort_by(|a, b| a.id.cmp(&b.id));
+        }
         self.receipt.mods.insert(id.to_owned(), mod_);
         self.save()
     }
 
     fn declare(&mut self, id: &str, source: &str, subdir: &str, reference: Option<&str>) -> Result<()> {
         let same = |e: &Entry| {
-            Source::parse(&e.source).is_ok_and(|(s, _)| s.name == source)
+            e.origin().is_ok_and(|s| s.name == source)
                 && e.subdir.trim_matches('/') == subdir
                 && e.reference.as_deref() == reference
                 && e.mods.is_some()
@@ -164,7 +192,12 @@ impl Records {
             mods.context("plugins.toml: mods is not a list")?.push(id);
         } else {
             let mut table = Table::new();
-            table["source"] = value(source);
+            if source.starts_with('/') {
+                let home = std::env::home_dir().and_then(|h| Some(Path::new(source).strip_prefix(h).ok()?.to_owned()));
+                table["path"] = value(home.map_or(source.to_owned(), |rest| format!("~/{}", rest.display())));
+            } else {
+                table["source"] = value(source);
+            }
             if !subdir.is_empty() {
                 table["subdir"] = value(subdir);
             }
@@ -180,7 +213,8 @@ impl Records {
     /// Forgets a mod. Only the entry that asked for it changes in plugins.toml.
     pub fn remove(&mut self, id: &str) -> Result<()> {
         let Some(installed) = self.receipt.mods.remove(id) else { bail!("{id} is not managed") };
-        self.lock.mods.retain(|l| l.id != id);
+        // The lock may already name the source that replaces this one.
+        self.lock.mods.retain(|l| l.id != id || l.source != installed.source);
         let covering = |e: &Entry| e.covers(id, &installed.source, &installed.path);
         while let Some(index) = self.config.plugin.iter().position(covering) {
             let last = self.config.plugin[index].mods.as_ref().is_none_or(|m| m.iter().all(|m| m == id));

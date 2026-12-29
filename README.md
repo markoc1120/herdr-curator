@@ -2,7 +2,7 @@
 
 A plugin manager for [Herdr App](https://herdr.dev). You list mods in `plugins.toml`, and `sync` restores the same commits on another machine.
 
-This is phase 0: a command line tool for installing, taking over, listing, removing and restoring mods. Updating, adding suggested keys and the Herdr panel come next.
+It is a command line tool for now. A Herdr panel comes next.
 
 ## Use
 
@@ -11,14 +11,30 @@ cargo install --path .
 
 herdr-curator add https://github.com/sodiumsun/agenttrail/tree/main/herdr/agenttrail
 herdr-curator add stefanoginella/herdr-powertools --mod git-panel --mod machine-stats
+herdr-curator add ~/src/my-mods
 herdr-curator list
+herdr-curator update                # everything, or name mods and sources
 herdr-curator remove agenttrail
 herdr-curator sync
 ```
 
 Every change shows its commit, files and effect on your layout, then asks first. Mods run with your user permissions, so look at the files before you approve. `herdr-app check` runs the mod's code, and only after you approve.
 
+If a source has several mods and you name none, `add` lists them and asks.
+
 If a mod is already installed, `add` finds the upstream commit it matches and manages it without rewriting anything. It refuses folders with edited files.
+
+`update` replaces a mod with its newest version and keeps files you added to its folder. It skips a mod you edited. If the new version fails its check, the old one stays.
+
+`sync` makes the profile match `plugins.toml` and `plugins.lock`: it installs missing mods, moves the others to their locked commits and offers to remove mods you no longer list.
+
+## Shortcuts
+
+Packages can suggest shortcuts in a `keys.json`. Curator shows them all and asks before it adds the free ones to yours. It never replaces a shortcut, and it skips ones that do not run the mod or that terminal programs need, such as `ctrl-l`. Removing a mod takes out only the shortcuts Curator added.
+
+## Local folders
+
+`add ~/src/my-mods` copies the folder's mods as they are now, including uncommitted changes and leaving out what `.gitignore` does. Run `sync` after an edit to copy them again. Curator never changes the folder. Its mods are not in `plugins.lock`, so another machine needs its own copy of the folder.
 
 ## Files
 
@@ -35,13 +51,17 @@ source = "sodiumsun/agenttrail"
 subdir = "herdr/agenttrail"   # optional: where to look
 ref = "next"                  # optional: a branch, tag or commit
 mods = ["agenttrail"]         # optional when there is only one
+
+[[plugin]]
+path = "~/src/my-mods"        # a local folder instead of a source
+mods = ["my-mod"]
 ```
 
 `HERDR_APP_HOME` selects another Herdr profile.
 
 ## Limits
 
-- Curator installs mod folders only. Helpers, keys and layouts stay manual.
+- Curator installs mod folders and shortcuts only. Helpers and layouts stay manual.
 - It refuses mods that contain symlinks or submodules.
 - Herdr docks a mod only the first time it sees it. After you remove and add one again, place it yourself.
 - If a pane still shows a mod you removed, close that pane.

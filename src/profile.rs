@@ -1,5 +1,6 @@
-//! One Herdr home: its mods, layouts and what Herdr itself owns.
+//! One Herdr home: its mods, layouts, shortcuts and what Herdr itself owns.
 
+use crate::keys::{self, Key};
 use crate::records::write_atomic;
 use crate::source::{GENERATED, Mod, hash_files};
 use anyhow::{Context, Result, ensure};
@@ -177,40 +178,83 @@ impl Profile {
             let removed = strip(&mut layout, id);
             let left = count(&layout, id);
             if removed + left > 0 {
-                let after = serde_json::to_string_pretty(&layout)? + if before.ends_with('\n') { "\n" } else { "" };
-                edits.push(LayoutEdit { name, path, before, after, removed, left });
+                edits.push(LayoutEdit { name, edit: Edit::new(path, before, &layout)?, removed, left });
             }
         }
         edits.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(edits)
     }
 
-    /// Keys in keys.json that run this mod.
-    pub fn keys_for(&self, id: &str) -> Vec<String> {
-        let keys = read_json(&self.home.join("keys.json")).unwrap_or_default();
-        let sections = keys.as_object().into_iter().flatten();
-        let bound = sections.flat_map(|(_, keys)| keys.as_object().into_iter().flatten());
-        let runs = |action: &str| {
-            action.strip_prefix("mod.open:") == Some(id)
-                || action.strip_prefix(id).is_some_and(|rest| rest.starts_with(['.', ':']))
-        };
-        bound.filter(|(_, a)| a.as_str().is_some_and(runs)).map(|(key, _)| key.clone()).collect()
+    pub fn keys(&self) -> Result<Value> {
+        let keys = read_json(&self.home.join("keys.json"))?;
+        let sections = keys.as_object().is_some_and(|keys| keys.values().all(Value::is_object));
+        ensure!(sections, "keys.json does not hold sections of shortcuts");
+        Ok(keys)
     }
+
+    fn edit_keys(&self, change: impl FnOnce(&mut Value)) -> Result<Edit> {
+        let path = self.home.join("keys.json");
+        let before = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        let mut keys = self.keys()?;
+        change(&mut keys);
+        Edit::new(path, before, &keys)
+    }
+
+    /// Adds the shortcuts that are still free, and says which those were.
+    pub fn bind(&self, id: &str, wanted: &[Key]) -> Result<(Edit, Vec<Key>)> {
+        let mut added = vec![];
+        let edit = self.edit_keys(|keys| {
+            for key in wanted {
+                if keys::refusal(keys, id, key).is_none() {
+                    keys[&key.section][&key.key] = key.action.clone();
+                    added.push(key.clone());
+                }
+            }
+        })?;
+        Ok((edit, added))
+    }
+
+    /// Takes out shortcuts Curator added, unless they do something else by now.
+    pub fn unbind(&self, added: &[Key]) -> Result<Edit> {
+        self.edit_keys(|keys| {
+            for key in added {
+                let Some(section) = keys.get_mut(&key.section).and_then(Value::as_object_mut) else { continue };
+                if section.get(&key.key) == Some(&key.action) {
+                    section.shift_remove(&key.key);
+                }
+                if section.is_empty()
+                    && let Some(keys) = keys.as_object_mut()
+                {
+                    keys.shift_remove(&key.section);
+                }
+            }
+        })
+    }
+}
+
+/// A new version of one of the user's JSON files.
+pub struct Edit {
+    path: PathBuf,
+    before: String,
+    after: String,
 }
 
 pub struct LayoutEdit {
     pub name: String,
-    path: PathBuf,
-    before: String,
-    after: String,
+    pub edit: Edit,
     pub removed: usize,
     /// References Curator cannot take out without changing the layout's structure.
     pub left: usize,
 }
 
-impl LayoutEdit {
+impl Edit {
+    fn new(path: PathBuf, before: String, after: &Value) -> Result<Edit> {
+        let after = serde_json::to_string_pretty(after)? + if before.ends_with('\n') { "\n" } else { "" };
+        Ok(Edit { path, before, after })
+    }
+
     pub fn apply(&self) -> Result<()> {
-        ensure!(fs::read_to_string(&self.path)? == self.before, "layout {} changed meanwhile; try again", self.name);
+        ensure!(fs::read_to_string(&self.path)? == self.before, "{} changed meanwhile; try again", self.path.display());
         write_atomic(&self.path, &self.after)
     }
 

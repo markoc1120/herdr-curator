@@ -18,6 +18,17 @@ if grep -qs BROKEN "$2/main.js"; then echo "missing formal parameter" >&2; exit 
 echo "// changed by the check" >> "$2/main.js"
 "#;
 
+const KEYS: &str = r#"{
+  "terminal": {
+    "ctrl-1": "terminal"
+  },
+  "global": {
+    "alt-t": "tab.new",
+    "alt-a": "tab.next"
+  }
+}
+"#;
+
 struct World {
     dir: TempDir,
 }
@@ -59,6 +70,7 @@ impl World {
         write(&home.join("installed.json"), r#"{"tabs": {}, "layout:main": {}}"#);
         write(&home.join("shared.json"), r#"{"layout": "mine"}"#);
         write(&home.join("seen.json"), r#"["tabs"]"#);
+        write(&home.join("keys.json"), KEYS);
         write(&home.join("mods/tabs/main.js"), "shipped");
         write(&home.join("layouts/main.json"), "{}");
         write(&home.join("layouts/mine.json"), r#"{"id": "root", "children": [{"id": "x", "size": {"px": 1.5}}]}"#);
@@ -124,8 +136,9 @@ impl World {
         ])
     }
 
+    /// The Git repository as a remote, not as a local folder.
     fn repo(&self) -> String {
-        self.path("repo").to_str().unwrap().to_owned()
+        format!("file://{}", self.path("repo").display())
     }
 
     fn read(&self, path: &str) -> String {
@@ -192,16 +205,17 @@ fn p2_finds_nested_packages_from_the_root_or_a_subdirectory() {
     world.commit(&[
         ("packages/one/mods/one/main.js", "1"),
         ("packages/one/mods/one/mod.json", "{}"),
-        ("packages/one/keys.json", r#"{"global": {"ctrl-o": "mod.open:one"}}"#),
         ("packages/two/mods/two/main.js", "2"),
         ("packages/two/mods/two/mod.json", "{}"),
     ]);
-    let text = world.run("y\n", &["add", &world.repo()]).fails("choose with --mod");
+    let text = world.run("", &["add", &world.repo()]).fails("nothing chosen");
     assert!(text.contains("packages/one/mods/one") && text.contains("packages/two/mods/two"));
+    world.run("three\ny\n", &["add", &world.repo()]).fails("no mod named three");
+    world.run("3\ny\n", &["add", &world.repo()]).fails("no mod named 3");
 
-    let text = world.run("y\n", &["add", &world.repo(), "--subdir", "packages/one"]).ok();
-    assert!(text.contains("ctrl-o → mod.open:one (global), suggested but not added"), "{text}");
-    world.run("y\n", &["add", &world.repo(), "--mod", "two"]).ok();
+    world.run("y\n", &["add", &world.repo(), "--subdir", "packages/one"]).ok();
+    assert!(!world.path("a/mods/two").exists());
+    world.run("2\ny\n", &["add", &world.repo()]).ok();
     assert!(world.path("a/mods/one/main.js").exists() && world.path("a/mods/two/main.js").exists());
     let config = world.read("x/config/herdr-curator/plugins.toml");
     assert!(config.contains("subdir = \"packages/one\"\nmods = [\"one\"]"), "{config}");
@@ -220,7 +234,7 @@ fn p3_adding_again_changes_nothing() {
     assert_eq!(world.state(), before);
 
     world.demo("two");
-    world.run("y\n", &["add", &world.repo()]).fails("Updating is not supported yet");
+    world.run("y\n", &["add", &world.repo()]).fails("run `herdr-curator update demo`");
     assert_eq!(world.state(), before);
 }
 
@@ -467,6 +481,219 @@ fn p13_installs_link_only_mods_and_clears_their_handler() {
     world.run("y\n", &["remove", "linky"]).ok();
     let layout: Value = serde_json::from_str(&world.read("a/layouts/mine.json")).unwrap();
     assert_eq!(layout, json!({"link_handlers": ["other"]}));
+}
+
+#[test]
+fn update_changes_one_mod_and_keeps_personal_files() {
+    let world = World::new();
+    let old = world.demo("one");
+    world.commit(&[("mods/other/main.js", "1"), ("mods/other/mod.json", "{}")]);
+    world.run("1 2\ny\n", &["add", &world.repo()]).ok();
+    assert!(world.run("", &["update"]).ok().contains("demo is up to date."));
+
+    write(&world.path("a/mods/demo/notes/mine.txt"), "personal");
+    symlink("/nowhere", world.path("a/mods/demo/link")).unwrap();
+    fs::remove_file(world.path("repo/mods/demo/art/logo.svg")).unwrap();
+    let new = world.commit(&[("mods/demo/main.js", "two"), ("mods/demo/new.js", ""), ("mods/other/main.js", "2")]);
+    let before = world.state();
+    let text = world.run("n\n", &["update", "demo"]).ok();
+    for shown in ["changed      main.js", "added        new.js", "deleted      art/logo.svg", &new] {
+        assert!(text.contains(shown), "{shown} missing:\n{text}");
+    }
+    assert_eq!(world.state(), before);
+
+    // The command shown for comparing works as printed.
+    let compare = text.lines().find_map(|l| l.trim().strip_prefix("Compare")).unwrap().trim();
+    let out = Command::new("sh").args(["-c", compare]).output().unwrap();
+    assert!(String::from_utf8(out.stdout).unwrap().contains("+two"));
+
+    assert!(world.run("y\n", &["update", "demo"]).ok().contains("demo: updated"));
+    assert_eq!(world.read("a/mods/demo/main.js"), "two");
+    assert!(world.path("a/mods/demo/new.js").exists() && !world.path("a/mods/demo/art").exists());
+    assert_eq!(world.read("a/mods/demo/notes/mine.txt"), "personal");
+    assert!(world.path("a/mods/demo/link").is_symlink());
+    assert_eq!(world.read("a/mods/other/main.js"), "1");
+    let list = world.list("a", "x");
+    assert_eq!((&list["demo"]["commit"], &list["demo"]["state"]), (&json!(new), &json!("managed")));
+    assert_ne!(list["other"]["commit"], json!(new));
+    assert_ne!(old, new);
+    assert_eq!(fs::read_dir(world.path("a/data/herdr-curator")).unwrap().count(), 0, "scratch files left");
+    world.run("y\n", &["update", &world.repo()]).ok();
+    assert_eq!(world.read("a/mods/other/main.js"), "2");
+    world.run("", &["update", "nope"]).fails("does not manage nope");
+}
+
+#[test]
+fn a_failed_update_keeps_the_working_version() {
+    let world = World::new();
+    world.commit(&[("mods/other/main.js", "1"), ("mods/other/mod.json", "{}")]);
+    world.demo("one");
+    world.run("1 2\ny\n", &["add", &world.repo()]).ok();
+    world.demo("BROKEN");
+    let before = world.state();
+    world.run("y\n", &["update"]).fails("missing formal parameter");
+    assert_eq!(world.state(), before);
+
+    world.commit(&[("mods/demo/main.js", "two"), ("mods/demo/keys.js", "theirs")]);
+    for blocked in ["a/mods", "x/config/herdr-curator", "x/data/herdr-curator/receipts"] {
+        let dir = world.path(blocked);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        world.run("y\n", &["update"]).fails("cannot write");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(world.state(), before, "{blocked}");
+    }
+
+    // Edits and personal files in the way stop only that mod.
+    world.commit(&[("mods/other/main.js", "2")]);
+    write(&world.path("a/mods/demo/keys.js"), "mine");
+    world.run("y\n", &["update"]).fails("the place of your own keys.js");
+    assert_eq!(world.read("a/mods/demo/keys.js"), "mine");
+    assert_eq!((world.read("a/mods/demo/main.js"), world.read("a/mods/other/main.js")), ("one".into(), "2".into()));
+    fs::remove_file(world.path("a/mods/demo/keys.js")).unwrap();
+    write(&world.path("a/mods/demo/main.js"), "edit");
+    world.run("y\n", &["update"]).fails("local edits: main.js");
+    assert_eq!(world.read("a/mods/demo/main.js"), "edit");
+}
+
+#[test]
+fn only_free_shortcuts_are_added_and_only_those_are_removed() {
+    let world = World::new();
+    world.demo("one");
+    let keys = r#"{"global": {"alt-d": "mod.open:demo", "alt-t": "mod.open:demo", "alt-s": "tab.close"}, "mod:demo": {"alt-t": "demo.x"}}"#;
+    world.commit(&[("keys.json", keys)]);
+
+    let text = world.run("y\nn\n", &["add", &world.repo()]).ok();
+    assert!(text.contains("alt-t → mod.open:demo (global), not added: already runs tab.new"), "{text}");
+    assert!(text.contains("alt-s → tab.close (global), not added: it does not run demo"), "{text}");
+    assert_eq!(world.read("a/keys.json"), KEYS);
+    world.run("y\n", &["remove", "demo"]).ok();
+
+    world.run("y\ny\n", &["add", &world.repo()]).ok();
+    let bound: Value = serde_json::from_str(&world.read("a/keys.json")).unwrap();
+    assert_eq!(bound["global"], json!({"alt-t": "tab.new", "alt-a": "tab.next", "alt-d": "mod.open:demo"}));
+    assert_eq!(bound["mod:demo"], json!({"alt-t": "demo.x"}));
+
+    // An update offers only shortcuts that are new, and remembers the old ones.
+    world.commit(&[("mods/demo/main.js", "two"), ("keys.json", &keys.replace("\"alt-s\"", "\"alt-n\": \"demo.n\", \"alt-s\""))]);
+    let text = world.run("y\ny\n", &["update"]).ok();
+    assert!(text.contains("alt-n → demo.n (global), free") && !text.contains("alt-d"), "{text}");
+
+    // The user's own shortcut for the mod stays, and so does one they changed.
+    let mine = world.read("a/keys.json").replace("\"alt-a\"", "\"alt-m\": \"mod.open:demo\",\n    \"alt-a\"");
+    write(&world.path("a/keys.json"), &mine.replace("\"demo.n\"", "\"tab.close\""));
+    let text = world.run("y\n", &["remove", "demo"]).ok();
+    assert!(text.contains("Keeps    shortcut alt-m"), "{text}");
+    let left: Value = serde_json::from_str(&world.read("a/keys.json")).unwrap();
+    let global = json!({"alt-t": "tab.new", "alt-m": "mod.open:demo", "alt-a": "tab.next", "alt-n": "tab.close"});
+    assert_eq!(left, json!({"terminal": {"ctrl-1": "terminal"}, "global": global}));
+
+    // Adding and removing leaves the file as it was, and a failure undoes the shortcuts.
+    write(&world.path("a/keys.json"), KEYS);
+    let receipts = world.path("x/data/herdr-curator/receipts");
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o555)).unwrap();
+    world.run("y\ny\n", &["add", &world.repo()]).fails("nothing was changed");
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(world.read("a/keys.json"), KEYS);
+    world.run("y\ny\n", &["add", &world.repo()]).ok();
+    assert_ne!(world.read("a/keys.json"), KEYS);
+    world.run("y\n", &["remove", "demo"]).ok();
+    assert_eq!(world.read("a/keys.json"), KEYS);
+}
+
+#[test]
+fn local_folders_refresh_on_sync_and_are_never_changed() {
+    let world = World::new();
+    let folder = world.path("home/src/mine");
+    write(&folder.join(".gitignore"), "*.log\n");
+    write(&folder.join(".gitattributes"), "* text eol=crlf\n");
+    write(&folder.join("mods/demo/main.js"), "one\r\n");
+    write(&folder.join("mods/demo/mod.json"), "{}");
+    write(&folder.join("mods/demo/debug.log"), "noise");
+    let mut before = BTreeMap::new();
+    snapshot(&folder, &mut before);
+
+    world.run("y\n", &["add", folder.to_str().unwrap()]).ok();
+    let mut after = BTreeMap::new();
+    snapshot(&folder, &mut after);
+    assert_eq!(after, before);
+    assert_eq!(world.read("a/mods/demo/main.js"), "one\r\n");
+    assert!(!world.path("a/mods/demo/debug.log").exists());
+    let config = world.read("x/config/herdr-curator/plugins.toml");
+    assert_eq!(config, "[[plugin]]\npath = \"~/src/mine\"\nmods = [\"demo\"]\n");
+    assert!(!world.path("x/config/herdr-curator/plugins.lock").exists() || !world.read("x/config/herdr-curator/plugins.lock").contains("demo"));
+
+    assert!(world.run("", &["sync"]).ok().contains("Every mod"));
+    for (command, label) in [("sync", "two"), ("update", "three")] {
+        write(&folder.join("mods/demo/main.js"), label);
+        assert!(world.run("y\n", &[command]).ok().contains("demo: updated"));
+        assert_eq!(world.read("a/mods/demo/main.js"), label);
+    }
+
+    // The cache is disposable.
+    fs::remove_dir_all(world.path("x/cache")).unwrap();
+    write(&folder.join("mods/demo/main.js"), "four");
+    world.run("y\n", &["sync"]).ok();
+    assert_eq!(world.read("a/mods/demo/main.js"), "four");
+
+    // A folder this machine does not have is an error, not a reason to remove the mod.
+    fs::rename(&folder, world.path("home/src/moved")).unwrap();
+    let text = world.run("y\n", &["sync"]).fails("is not a folder on this machine");
+    assert!(!text.contains("Remove"), "{text}");
+    assert!(world.path("a/mods/demo/main.js").exists());
+}
+
+#[test]
+fn sync_follows_the_lock_and_offers_to_remove_undeclared_mods() {
+    let world = World::new();
+    world.demo("one");
+    world.commit(&[("mods/other/main.js", "1"), ("mods/other/mod.json", "{}")]);
+    world.run("1 2\ny\n", &["add", &world.repo()]).ok();
+    let copy = |from: &str, to: &str| {
+        for name in ["plugins.toml", "plugins.lock"] {
+            let text = world.read(&format!("{from}/config/herdr-curator/{name}"));
+            write(&world.path(&format!("{to}/config/herdr-curator")).join(name), &text);
+        }
+    };
+    world.profile("b");
+    copy("x", "y");
+    world.run_in("b", "y", "y\n", &["sync"]).ok();
+
+    // Machine A updates one mod and drops the other; machine B gets both from the files alone.
+    world.demo("two");
+    world.run("y\n", &["update", "demo"]).ok();
+    world.run("y\n", &["remove", "other"]).ok();
+    world.demo("three");
+    copy("x", "y");
+    let text = world.run_in("b", "y", "n\nn\n", &["sync"]).ok();
+    assert!(text.contains("other is installed but no longer in plugins.toml") && text.contains("Update demo"), "{text}");
+    assert!(world.path("b/mods/other/main.js").exists());
+    assert_eq!(world.read("b/mods/demo/main.js"), "one");
+    world.run_in("b", "y", "y\ny\n", &["sync"]).ok();
+    assert!(!world.path("b/mods/other").exists());
+    assert_eq!(world.read("b/mods/demo/main.js"), "two");
+    let lock = |xdg: &str| world.read(&format!("{xdg}/config/herdr-curator/plugins.lock"));
+    assert_eq!(lock("x"), lock("y"));
+    assert!(world.run_in("b", "y", "", &["sync"]).ok().contains("Every mod"));
+}
+
+#[test]
+fn a_mod_can_move_to_another_source() {
+    let world = World::new();
+    world.demo("one");
+    world.run("y\n", &["add", &world.repo()]).ok();
+    write(&world.path("fork/mods/demo/main.js"), "fork");
+    write(&world.path("fork/mods/demo/mod.json"), "{}");
+    let text = format!("[[plugin]]\npath = \"{}\"\nmods = [\"demo\"]\n", world.path("fork").display());
+    write(&world.path("x/config/herdr-curator/plugins.toml"), &text);
+    world.run("y\ny\n", &["sync"]).ok();
+    assert_eq!(world.read("a/mods/demo/main.js"), "fork");
+    assert_eq!(world.read("x/config/herdr-curator/plugins.toml"), text);
+
+    for (bad, why) in [("source = \"~/x\"", "path = "), ("path = \"x\"", "absolute"), ("mods = []", "either source or path")] {
+        write(&world.path("x/config/herdr-curator/plugins.toml"), &format!("[[plugin]]\n{bad}\n"));
+        world.run("y\n", &["sync"]).fails(why);
+    }
+    assert!(world.path("a/mods/demo/main.js").exists());
 }
 
 #[test]
