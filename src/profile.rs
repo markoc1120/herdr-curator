@@ -94,6 +94,12 @@ impl Profile {
         self.home.join("mods").join(id)
     }
 
+    /// Whether an installed mod has a view, and its mod.json.
+    pub fn entry_point(&self, id: &str) -> (bool, Value) {
+        let dir = self.mod_dir(id);
+        (dir.join("main.js").is_file(), read_json(&dir.join("mod.json")).unwrap_or_default())
+    }
+
     /// Curator's scratch space on the profile's own filesystem, so a rename is one step.
     pub fn scratch(&self) -> PathBuf {
         self.home.join("data/herdr-curator")

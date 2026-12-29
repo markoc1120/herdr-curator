@@ -1,7 +1,7 @@
 //! What Curator remembers: the portable plugins.toml and plugins.lock, and this profile's receipt.
 
 use crate::keys::Key;
-use crate::source::{Source, is_under};
+use crate::source::{Source, is_snapshot, is_under};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -164,8 +164,8 @@ impl Records {
             self.declare(id, &mod_.source, subdir, reference)?;
         }
         self.lock.mods.retain(|l| l.id != id);
-        // Another machine cannot fetch a snapshot of a local folder, so there is nothing to lock.
-        if !mod_.source.starts_with('/') {
+        // Another machine cannot fetch a snapshot, so there is nothing to lock.
+        if !is_snapshot(&mod_.source) {
             self.lock.mods.push(Locked {
                 id: id.to_owned(),
                 source: mod_.source.clone(),

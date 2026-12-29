@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "Curator",
+  "overlay": { "kind": "window", "width": 760, "height": 0.8 },
+  "palette": [
+    {
+      "title": "Curator: Manage Plugins",
+      "command": "mod.open",
+      "args": { "name": "curator" },
+      "words": "mods plugins install add update remove sync"
+    }
+  ]
+}

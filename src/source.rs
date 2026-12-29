@@ -13,9 +13,21 @@ use std::process::{Command, Stdio};
 /// Herdr writes these into every mod folder, so nobody else can own them.
 pub const GENERATED: [&str; 2] = ["gpui-kit.d.ts", "jsconfig.json"];
 
+/// The source that holds Curator's own panel, so the panel always matches this program.
+pub const BUILTIN: &str = "builtin";
+const PANEL: [(&str, &str); 2] = [
+    ("main.js", include_str!("../mods/curator/main.js")),
+    ("mod.json", include_str!("../mods/curator/mod.json")),
+];
+
+/// Whether a source is copied from this machine, so there is no commit another machine could fetch.
+pub fn is_snapshot(source: &str) -> bool {
+    source == BUILTIN || source.starts_with('/')
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source {
-    /// `owner/repo`, a `file://` URL, or the absolute path of a local folder.
+    /// `owner/repo`, a `file://` URL, the absolute path of a local folder, or `builtin`.
     pub name: String,
     pub url: String,
 }
@@ -27,7 +39,7 @@ impl Source {
             let path = fs::canonicalize(expand(input)?).with_context(|| format!("cannot open {input}"))?;
             return Ok((Source::folder(path.to_str().context("the path is not UTF-8")?)?, None));
         }
-        if input.starts_with("file:///") {
+        if input.starts_with("file:///") || input == BUILTIN {
             return Ok((Source { name: input.to_owned(), url: input.to_owned() }, None));
         }
         let rest = input
@@ -58,10 +70,6 @@ impl Source {
         ensure!(path.is_absolute(), "{path:?}: use an absolute path or ~/");
         let name = path.to_str().context("the path is not UTF-8")?.to_owned();
         Ok(Source { url: name.clone(), name })
-    }
-
-    pub fn is_folder(&self) -> bool {
-        self.name.starts_with('/')
     }
 
     /// A page with the author's instructions, if there is one.
@@ -157,6 +165,20 @@ fn git() -> Command {
     git
 }
 
+/// A Git blob id for some bytes.
+pub fn hash(bytes: &[u8]) -> Result<String> {
+    let mut child = git()
+        .args(["hash-object", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("cannot run git")?;
+    child.stdin.take().expect("piped").write_all(bytes)?;
+    let out = child.wait_with_output()?;
+    ensure!(out.status.success(), "git hash-object failed");
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
 fn output(command: &mut Command) -> Result<Vec<u8>> {
     let out = command.stdin(Stdio::null()).output().context("cannot run git")?;
     ensure!(out.status.success(), "git: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -202,6 +224,16 @@ pub struct Resolved {
 
 impl Repo {
     pub fn open(source: &Source, cache: &Path) -> Result<Repo> {
+        let mut source = source.clone();
+        if source.name == BUILTIN {
+            let folder = cache.join("builtin");
+            let panel = folder.join("mods/curator");
+            fs::create_dir_all(&panel).with_context(|| format!("cannot write {}", panel.display()))?;
+            for (file, text) in PANEL {
+                fs::write(panel.join(file), text)?;
+            }
+            source.url = folder.to_str().context("the cache path is not UTF-8")?.to_owned();
+        }
         let mut hash = DefaultHasher::new();
         source.url.hash(&mut hash);
         let slug = source.name.rsplit('/').next().unwrap_or_default();
@@ -211,7 +243,7 @@ impl Repo {
             let partial = dir.with_extension("partial");
             let _ = fs::remove_dir_all(&partial);
             fs::create_dir_all(cache.join("repos"))?;
-            if source.is_folder() {
+            if is_snapshot(&source.name) {
                 output(git().args(["init", "--quiet", "--bare", "--object-format=sha1"]).arg(&partial))?;
                 // Snapshots hold the exact bytes on disk: no line ending changes, no filter programs.
                 fs::create_dir_all(partial.join("info"))?;
@@ -222,7 +254,7 @@ impl Repo {
             }
             fs::rename(&partial, &dir)?;
         }
-        Ok(Repo { dir, source: source.clone() })
+        Ok(Repo { dir, source })
     }
 
     fn git(&self) -> Command {
@@ -252,9 +284,9 @@ impl Repo {
     }
 
     /// A command that prints what changed in one folder between two commits.
-    pub fn diff_command(&self, from: &str, to: &str, path: &str) -> String {
-        let quote = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
-        format!("git --git-dir {} diff {from} {to} -- {}", quote(&self.dir.to_string_lossy()), quote(path))
+    pub fn diff_command(&self, from: &str, to: &str, path: &str) -> Vec<String> {
+        let dir = self.dir.to_string_lossy();
+        ["git", "--git-dir", &dir, "diff", from, to, "--", path].map(str::to_owned).to_vec()
     }
 
     fn fetch(&self) -> Result<()> {
@@ -279,7 +311,7 @@ impl Repo {
 
     /// Makes a locked commit available, fetching only when the cache lacks it.
     pub fn require(&self, commit: &str) -> Result<()> {
-        if self.source.is_folder() {
+        if is_snapshot(&self.source.name) {
             ensure!(self.commit(commit).is_some(), "that snapshot of {} is gone", self.source.name);
             return Ok(());
         }
@@ -297,7 +329,7 @@ impl Repo {
     /// The newest commit of `reference`, or of the default branch. For a folder, its current files.
     pub fn latest(&self, reference: Option<&str>) -> Result<Resolved> {
         let subdir = String::new();
-        if self.source.is_folder() {
+        if is_snapshot(&self.source.name) {
             return Ok(Resolved { commit: self.snapshot()?, reference: None, subdir });
         }
         self.fetch()?;

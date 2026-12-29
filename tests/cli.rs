@@ -146,8 +146,15 @@ impl World {
     }
 
     fn list(&self, home: &str, xdg: &str) -> BTreeMap<String, Value> {
-        let rows: Vec<Value> = serde_json::from_str(&self.run_in(home, xdg, "", &["list", "--json"]).ok()).unwrap();
-        rows.into_iter().map(|r| (r["id"].as_str().unwrap().to_owned(), r)).collect()
+        let report: Value = serde_json::from_str(&self.run_in(home, xdg, "", &["list", "--json"]).ok()).unwrap();
+        let rows = report["installed"].as_array().unwrap().iter();
+        rows.map(|r| (r["id"].as_str().unwrap().to_owned(), r.clone())).collect()
+    }
+
+    /// Runs a command as the panel does, without anything on its standard input.
+    fn json(&self, args: &[&str]) -> Value {
+        let text = self.run("", &[&["--json"], args].concat()).text;
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"))
     }
 
     /// Everything a cancelled or failed command must leave alone.
@@ -582,7 +589,7 @@ fn only_free_shortcuts_are_added_and_only_those_are_removed() {
     let mine = world.read("a/keys.json").replace("\"alt-a\"", "\"alt-m\": \"mod.open:demo\",\n    \"alt-a\"");
     write(&world.path("a/keys.json"), &mine.replace("\"demo.n\"", "\"tab.close\""));
     let text = world.run("y\n", &["remove", "demo"]).ok();
-    assert!(text.contains("Keeps    shortcut alt-m"), "{text}");
+    assert!(text.contains("Keeps        shortcut alt-m"), "{text}");
     let left: Value = serde_json::from_str(&world.read("a/keys.json")).unwrap();
     let global = json!({"alt-t": "tab.new", "alt-m": "mod.open:demo", "alt-a": "tab.next", "alt-n": "tab.close"});
     assert_eq!(left, json!({"terminal": {"ctrl-1": "terminal"}, "global": global}));
@@ -694,6 +701,95 @@ fn a_mod_can_move_to_another_source() {
         world.run("y\n", &["sync"]).fails(why);
     }
     assert!(world.path("a/mods/demo/main.js").exists());
+}
+
+fn digest(reply: &Value) -> &str {
+    reply["review"]["digest"].as_str().unwrap_or_else(|| panic!("no review: {reply:#}"))
+}
+
+#[test]
+fn json_installs_only_the_review_that_was_approved() {
+    let world = World::new();
+    let commit = world.demo("one");
+    world.commit(&[("keys.json", r#"{"global": {"alt-d": "mod.open:demo"}}"#)]);
+    let before = world.state();
+    let add = ["add", &world.repo()];
+    let reply = world.json(&add);
+    assert_eq!((world.state(), &reply["errors"]), (before.clone(), &json!([])));
+    assert!(!world.path("checks").exists(), "the mod's code ran before approval");
+    let review = &reply["review"];
+    assert_eq!(review["shortcuts"], json!(["alt-d → mod.open:demo (global)"]));
+    let file = review["mods"][0]["files"][1].clone();
+    assert_eq!(file, json!(["", "main.js"]));
+    let staged = Path::new(review["mods"][0]["inspect"].as_str().unwrap()).join("main.js");
+    assert_eq!(fs::read_to_string(staged).unwrap(), "one");
+
+    // The branch moves after the review, so the old approval does not count.
+    let old = digest(&reply).to_owned();
+    world.demo("two");
+    let reply = world.json(&["add", &world.repo(), "--approve", &old]);
+    assert!(reply["messages"][0].as_str().unwrap().contains("changed since you looked"), "{reply:#}");
+    assert_ne!(digest(&reply), old);
+    assert_eq!(world.state(), before);
+
+    let reply = world.json(&["add", &world.repo(), "--approve", digest(&reply)]);
+    assert_eq!((&reply["review"], &reply["messages"]), (&Value::Null, &json!(["demo: installed."])));
+    assert_eq!((world.read("a/mods/demo/main.js"), world.read("a/keys.json")), ("two".into(), KEYS.into()));
+    let row = &world.list("a", "x")["demo"];
+    assert_eq!(row["open"], json!({"name": "pane.split", "args": {"direction": "right", "mod": "demo"}}));
+    assert_ne!(row["commit"], json!(commit));
+
+    let reply = world.json(&["remove", "demo"]);
+    world.json(&["remove", "demo", "--approve", digest(&reply)]);
+    let reply = world.json(&add);
+    world.json(&["add", "--approve", digest(&reply), "--keys", "--", &world.repo()]);
+    assert!(world.read("a/keys.json").contains("alt-d"));
+
+    let reply = world.json(&["remove", "nope"]);
+    assert_eq!(reply["errors"], json!(["Curator does not manage nope"]));
+}
+
+#[test]
+fn json_asks_one_question_at_a_time() {
+    let world = World::new();
+    world.demo("one");
+    world.commit(&[("mods/other/main.js", "1"), ("mods/other/mod.json", "{}")]);
+    let reply = world.json(&["add", &world.repo()]);
+    assert_eq!(reply["choose"][1], json!({"id": "other", "path": "mods/other"}));
+    let add = ["add", &world.repo(), "--mod", "demo", "--mod", "other"];
+    let reply = world.json(&add);
+    world.json(&[&add[..], &["--approve", digest(&reply)]].concat());
+
+    // Sync wants to remove one mod and install the other again.
+    let config = world.read("x/config/herdr-curator/plugins.toml").replace(", \"other\"", "");
+    write(&world.path("x/config/herdr-curator/plugins.toml"), &config);
+    fs::remove_dir_all(world.path("a/mods/demo")).unwrap();
+    let removal = world.json(&["sync"]);
+    assert_eq!(removal["review"]["mods"][0]["title"], json!("Remove other"));
+    let install = world.json(&["sync", "--decline", digest(&removal)]);
+    assert_eq!(install["review"]["mods"][0]["title"], json!("Install demo"));
+    assert!(!install.to_string().contains("changed since"));
+    world.json(&["sync", "--decline", digest(&removal), "--approve", digest(&install)]);
+    assert!(world.path("a/mods/demo").exists() && world.path("a/mods/other").exists());
+    let last = world.json(&["sync", "--approve", digest(&removal)]);
+    assert!(last["review"].is_null() && !world.path("a/mods/other").exists(), "{last:#}");
+}
+
+#[test]
+fn init_installs_the_panel_and_another_machine_restores_it() {
+    let world = World::new();
+    let text = world.run("y\n", &["init"]).ok();
+    assert!(text.contains("mod.open --name curator") && text.contains("curator  managed"), "{text}");
+    assert_eq!(world.read("a/mods/curator/main.js"), include_str!("../mods/curator/main.js"));
+    let config = world.read("x/config/herdr-curator/plugins.toml");
+    assert_eq!(config, "[[plugin]]\nsource = \"builtin\"\nmods = [\"curator\"]\n");
+    assert!(world.run("", &["init"]).ok().contains("already installed"));
+    assert!(world.run("", &["update"]).ok().contains("curator is up to date"));
+
+    world.profile("b");
+    write(&world.path("y/config/herdr-curator/plugins.toml"), &config);
+    world.run_in("b", "y", "y\n", &["sync"]).ok();
+    assert!(world.path("b/mods/curator/main.js").exists());
 }
 
 #[test]

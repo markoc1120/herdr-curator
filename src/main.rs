@@ -2,17 +2,19 @@ mod keys;
 mod profile;
 mod records;
 mod source;
+mod ui;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use keys::Key;
 use profile::{Edit, Profile, diff, scan};
 use records::{Entry, Installed, Records};
-use source::{Mod, Repo, Source, clean_subdir, is_under};
+use serde_json::{Value, json};
+use source::{BUILTIN, Mod, Repo, Source, clean_subdir, is_snapshot, is_under};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use ui::{Choice, Details, Review, Ui, Unanswered};
 
 /// A plugin manager for Herdr App
 #[derive(Parser)]
@@ -20,10 +22,25 @@ use std::path::{Path, PathBuf};
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+    /// Print one JSON object and never prompt. A command that needs an answer changes nothing and
+    /// returns a review; run it again with --approve and the review's digest
+    #[arg(long, global = true)]
+    json: bool,
+    /// With --json: approve the review with this digest (repeatable)
+    #[arg(long, global = true, value_name = "DIGEST")]
+    approve: Vec<String>,
+    /// With --json: say no to the review with this digest and go on (repeatable)
+    #[arg(long, global = true, value_name = "DIGEST")]
+    decline: Vec<String>,
+    /// With --json: also add the review's free shortcuts
+    #[arg(long, global = true)]
+    keys: bool,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Install Curator's panel in Herdr, and list the mods you have
+    Init,
     /// Review and install mods from GitHub or a local folder
     Add {
         /// owner/repo, a GitHub URL (also /tree/REF/PATH), or a path to a local folder
@@ -36,10 +53,7 @@ enum Commands {
         mods: Vec<String>,
     },
     /// Show installed mods, where they came from and whether they were edited
-    List {
-        #[arg(long)]
-        json: bool,
-    },
+    List,
     /// Remove a mod Curator installed
     Remove { id: String },
     /// Review and install newer versions, or copy local folders again
@@ -52,17 +66,17 @@ enum Commands {
 }
 
 fn main() {
-    let result = match Cli::parse().command {
-        Commands::Add { source, subdir, mods } => App::open().and_then(|mut app| app.add(&source, subdir, &mods)),
-        Commands::List { json } => App::open().and_then(|app| app.list(json)),
-        Commands::Remove { id } => App::open().and_then(|mut app| app.remove(&id)),
-        Commands::Update { targets } => App::open().and_then(|mut app| app.update(&targets)),
-        Commands::Sync => App::open().and_then(|mut app| app.sync()),
-    };
-    if let Err(error) = result {
-        eprintln!("Error: {error:#}");
-        std::process::exit(1);
-    }
+    let cli = Cli::parse();
+    let mut ui = Ui::new(cli.json, cli.keys, cli.approve, cli.decline);
+    let result = App::open().and_then(|mut app| match cli.command {
+        Commands::Init => app.add(&mut ui, BUILTIN, None, &[]).and_then(|()| app.list(&mut ui)),
+        Commands::Add { source, subdir, mods } => app.add(&mut ui, &source, subdir, &mods),
+        Commands::List => app.list(&mut ui),
+        Commands::Remove { id } => app.remove(&mut ui, &id),
+        Commands::Update { targets } => app.update(&mut ui, &targets),
+        Commands::Sync => app.sync(&mut ui),
+    });
+    std::process::exit(ui.finish(result));
 }
 
 struct App {
@@ -108,33 +122,6 @@ fn xdg(name: &str, fallback: &str) -> Result<PathBuf> {
 
 fn short(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
-}
-
-fn ask(question: &str) -> Result<String> {
-    print!("\n{question} ");
-    std::io::stdout().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
-    Ok(answer.trim().to_owned())
-}
-
-fn confirm(question: &str) -> Result<bool> {
-    let answer = ask(&format!("{question} [y/N]"))?;
-    Ok(matches!(answer.to_lowercase().as_str(), "y" | "yes"))
-}
-
-/// Asks which mods of a collection to install.
-fn choose(mods: &[Mod]) -> Result<Vec<String>> {
-    println!("Found several mods:\n");
-    for (i, found) in mods.iter().enumerate() {
-        println!("  {:>3}  {}  ({})", i + 1, found.id, found.path);
-    }
-    let answer = ask("Which ones? Numbers or names, separated by spaces:")?;
-    let words = answer.split([' ', ',']).filter(|w| !w.is_empty());
-    let number = |word: &str| mods.get(word.parse::<usize>().ok()?.checked_sub(1)?);
-    let ids: Vec<_> = words.map(|w| number(w).map_or(w, |found| &found.id).to_owned()).collect();
-    ensure!(!ids.is_empty(), "nothing chosen; pick here or with --mod ID");
-    Ok(ids)
 }
 
 /// Picks mods by id, or the only one there is.
@@ -211,7 +198,7 @@ impl App {
         Ok(App { profile, records, cache: xdg("XDG_CACHE_HOME", ".cache")?, _running: running })
     }
 
-    fn add(&mut self, input: &str, subdir: Option<String>, ids: &[String]) -> Result<()> {
+    fn add(&mut self, ui: &mut Ui, input: &str, subdir: Option<String>, ids: &[String]) -> Result<()> {
         let (source, tree) = Source::parse(input)?;
         ensure!(tree.is_none() || subdir.is_none(), "use either a /tree/ URL or --subdir, not both");
         let repo = Repo::open(&source, &self.cache)?;
@@ -223,13 +210,17 @@ impl App {
             at.subdir = clean_subdir(&subdir)?;
         }
         let (mods, skipped) = repo.discover(&at.commit, &at.subdir)?;
-        let chosen = if ids.is_empty() && mods.len() > 1 { choose(&mods)? } else { ids.to_vec() };
+        let chosen = if ids.is_empty() && mods.len() > 1 {
+            ui.choose(mods.iter().map(|m| Choice { id: m.id.clone(), path: m.path.clone() }).collect())?
+        } else {
+            ids.to_vec()
+        };
         let mut items = vec![];
         for found in select(mods, &skipped, &chosen)? {
             let id = found.id.clone();
             let Some(change) = self.plan(&repo, &at.commit, found, true)? else {
                 let installed = self.records.installed()[&id].clone();
-                println!("{id} is already installed at {}.", short(&installed.commit));
+                ui.say(format!("{id} is already installed at {}.", short(&installed.commit)));
                 self.records.add(&id, installed, &at.subdir, at.reference.as_deref())?;
                 continue;
             };
@@ -239,7 +230,7 @@ impl App {
             let (subdir, reference) = (at.subdir.clone(), at.reference.clone());
             items.push(Item { repo: &repo, change, subdir, reference, keys: vec![] });
         }
-        let failed = self.review_and_apply(items)?;
+        let failed = self.review_and_apply(ui, items)?;
         ensure!(failed == 0, "{failed} not installed");
         Ok(())
     }
@@ -300,7 +291,7 @@ impl App {
     }
 
     /// Finds the free shortcuts among the package's suggestions, and describes every suggestion.
-    fn suggest(&self, item: &mut Item, bound: &mut Result<serde_json::Value>) -> Result<Vec<String>> {
+    fn suggest(&self, item: &mut Item, bound: &mut Result<Value>) -> Result<Vec<String>> {
         let Change { action, commit, found } = &item.change;
         let known = match action {
             Action::Install => vec![],
@@ -333,20 +324,20 @@ impl App {
     }
 
     /// Shows one plan, asks once, then applies each mod on its own. Returns how many failed.
-    fn review_and_apply(&mut self, mut items: Vec<Item>) -> Result<usize> {
+    fn review_and_apply(&mut self, ui: &mut Ui, mut items: Vec<Item>) -> Result<usize> {
         if items.is_empty() {
             return Ok(0);
         }
         let stage = self.cache.join("stage");
         let _ = fs::remove_dir_all(&stage);
         let mut bound = self.profile.keys();
+        let mut mods = vec![];
         for item in &mut items {
             let dir = stage.join(&item.change.found.id);
             item.repo.extract(&item.change.found, &dir)?;
             let suggestions = self.suggest(item, &mut bound)?;
-            self.show(item, &dir, &suggestions)?;
+            mods.push(self.details(item, &dir, suggestions)?);
         }
-        println!("\nMods run with your user permissions.");
         let question = if items.iter().all(|i| matches!(i.change.action, Action::TakeOver)) {
             "Manage with Curator?"
         } else if items.iter().all(|i| matches!(i.change.action, Action::Update(_))) {
@@ -354,18 +345,14 @@ impl App {
         } else {
             "Approve, check and install?"
         };
-        if !confirm(question)? {
+        let shortcuts: Vec<_> = items.iter().flat_map(|i| &i.keys).map(Key::to_string).collect();
+        // An unanswered review keeps its staged files, so the panel can show them.
+        if !ui.approve(Review { question, mods, shortcuts: shortcuts.clone() })? {
             fs::remove_dir_all(&stage)?;
-            println!("Cancelled. Nothing changed.");
             return Ok(0);
         }
-        let free: Vec<_> = items.iter().flat_map(|i| &i.keys).map(|k| format!("\n  {k}")).collect();
-        if !free.is_empty() {
-            println!("\nFree shortcuts:{}", free.concat());
-            println!("Once keys.json is edited, Herdr no longer adds its own new shortcuts to it.");
-            if !confirm("Add them to keys.json?")? {
-                items.iter_mut().for_each(|i| i.keys.clear());
-            }
+        if !ui.approve_shortcuts(&shortcuts)? {
+            items.iter_mut().for_each(|i| i.keys.clear());
         }
         let mut failed = 0;
         for item in &items {
@@ -373,13 +360,24 @@ impl App {
             let id = &found.id;
             match self.apply(item, &stage.join(id)) {
                 Ok(()) => match action {
-                    Action::TakeOver => println!("{id}: now managed at {}.", short(commit)),
-                    Action::Update(old) => println!("{id}: updated {} → {}.", short(&old.commit), short(commit)),
-                    Action::Install => println!("{id}: installed. {}", how_to_open(found, &found.validate(item.repo)?)),
+                    Action::TakeOver => ui.say(format!("{id}: now managed at {}.", short(commit))),
+                    Action::Update(old) => {
+                        ui.say(format!("{id}: updated {} → {}.", short(&old.commit), short(commit)));
+                    }
+                    Action::Install => {
+                        // Only the author knows whether the mod also needs a program or a service.
+                        let page = item.repo.source.page(commit, found.package());
+                        let page = page.map(|page| format!(" It may need more than its files, see {page}"));
+                        ui.say(format!("{id}: installed.{}", page.unwrap_or_default()));
+                        // The panel opens mods itself.
+                        if !ui.json {
+                            ui.say(how_to_open(id, found.has("main.js"), &found.validate(item.repo)?));
+                        }
+                    }
                 },
                 Err(error) => {
                     failed += 1;
-                    eprintln!("{id}: {error:#}");
+                    ui.fail(format!("{id}: {error:#}"));
                 }
             }
         }
@@ -387,30 +385,29 @@ impl App {
         Ok(failed)
     }
 
-    fn show(&self, item: &Item, stage: &Path, suggestions: &[String]) -> Result<()> {
+    /// What the user needs to know about a change before saying yes.
+    fn details(&self, item: &Item, stage: &Path, suggestions: Vec<String>) -> Result<Details> {
         let repo = item.repo;
         let Change { action, commit, found } = &item.change;
-        let title = match action {
-            Action::Install => "Install",
-            Action::TakeOver => "Take over",
-            Action::Update(_) => "Update",
-        };
-        println!("\n{title} {}\n", found.id);
-        println!("  Source       {} · {}", repo.source.name, found.path);
-        println!("  {:11}  {commit}", if repo.source.is_folder() { "Snapshot" } else { "Commit" });
-        println!("  Destination  {}", self.profile.mod_dir(&found.id).display());
+        let id = found.id.clone();
+        let version = if is_snapshot(&repo.source.name) { "Snapshot" } else { "Commit" };
+        let mut facts = vec![
+            ("Source", format!("{} · {}", repo.source.name, found.path)),
+            (version, commit.clone()),
+            ("Destination", self.profile.mod_dir(&found.id).display().to_string()),
+        ];
         if let Action::TakeOver = action {
-            println!("  Files        {} already match; none will be rewritten", found.files.len());
+            facts.push(("Files", format!("{} already match; none will be rewritten", found.files.len())));
             let upstream = repo.files(commit, &found.path)?.files;
             let absent: Vec<_> = upstream.into_iter().map(|f| f.path).filter(|f| !found.has(f)).collect();
             if !absent.is_empty() {
-                println!("  Not here     {} (stays that way)", absent.join(", ").escape_debug());
+                facts.push(("Not here", format!("{} (stays that way)", absent.join(", ").escape_debug())));
             }
             let extra = diff(&scan(&self.profile.mod_dir(&found.id))?, &found.blobs()).extra;
             if !extra.is_empty() {
-                println!("  Yours        {}", extra.join(", ").escape_debug());
+                facts.push(("Yours", extra.join(", ").escape_debug().to_string()));
             }
-            return Ok(());
+            return Ok(Details { title: format!("Take over {id}"), id, facts, ..Details::default() });
         }
         let entry_points = |has: &dyn Fn(&str) -> bool| ["main.js", "link.js"].map(has);
         let docks = match action {
@@ -420,31 +417,32 @@ impl App {
             _ => true,
         };
         if docks {
-            println!("  Layout       {}", self.profile.placement(found, &found.validate(repo)?));
+            facts.push(("Layout", self.profile.placement(found, &found.validate(repo)?)));
         }
-        for suggestion in suggestions {
-            println!("  Shortcut     {suggestion}");
-        }
+        facts.extend(suggestions.into_iter().map(|suggestion| ("Shortcut", suggestion)));
         if let Some(page) = repo.source.page(commit, found.package()) {
-            println!("  Instructions {page}");
+            facts.push(("Instructions", page));
         }
-        println!("  Inspect      {}", stage.display());
+        let inspect = Some(stage.display().to_string());
         if let Action::Update(old) = action {
-            println!("  Replaces     {}", old.commit);
-            println!("  Compare      {}", repo.diff_command(&old.commit, commit, &found.path));
+            facts.push(("Replaces", old.commit.clone()));
             let changes = diff(&found.blobs(), &old.files);
-            for (mark, files) in [("changed", changes.changed), ("added", changes.extra), ("deleted", changes.missing)] {
-                for file in files {
-                    println!("  {mark:11}  {file}");
-                }
-            }
-            return Ok(());
+            let marked = [("changed", changes.changed), ("added", changes.extra), ("deleted", changes.missing)];
+            let files = marked.into_iter().flat_map(|(mark, files)| files.into_iter().map(move |f| (mark, f)));
+            // The old files are in the cache unless it was cleared or upstream dropped them.
+            let compare = repo.require(&old.commit).is_ok();
+            return Ok(Details {
+                title: format!("Update {id}"),
+                id,
+                facts,
+                files: files.collect(),
+                inspect,
+                compare: compare.then(|| repo.diff_command(&old.commit, commit, &found.path)),
+            });
         }
-        println!("  Files        {}", found.files.len());
-        for file in &found.files {
-            println!("               {}", file.path);
-        }
-        Ok(())
+        facts.push(("Files", found.files.len().to_string()));
+        let files = found.files.iter().map(|f| ("", f.path.clone())).collect();
+        Ok(Details { title: format!("Install {id}"), id, facts, files, inspect, compare: None })
     }
 
     fn apply(&mut self, item: &Item, stage: &Path) -> Result<()> {
@@ -520,7 +518,7 @@ impl App {
         Ok(())
     }
 
-    fn update(&mut self, targets: &[String]) -> Result<()> {
+    fn update(&mut self, ui: &mut Ui, targets: &[String]) -> Result<()> {
         let mut chosen = BTreeMap::new();
         for target in targets {
             let source = Source::parse(target).map(|(source, _)| source.name).unwrap_or_default();
@@ -539,10 +537,10 @@ impl App {
         for (id, installed) in &chosen {
             match self.newer(id, installed, &mut repos, &mut newest) {
                 Ok(Some((change, reference))) => changes.push((&installed.source, change, reference)),
-                Ok(None) => println!("{id} is up to date."),
+                Ok(None) => ui.say(format!("{id} is up to date.")),
                 Err(error) => {
                     problems += 1;
-                    eprintln!("{id}: {error:#}");
+                    ui.fail(format!("{id}: {error:#}"));
                 }
             }
         }
@@ -550,7 +548,7 @@ impl App {
             // The entry in plugins.toml exists already, so its subdirectory is not needed.
             Item { repo: &repos[source], change, subdir: String::new(), reference, keys: vec![] }
         });
-        problems += self.review_and_apply(items.collect())?;
+        problems += self.review_and_apply(ui, items.collect())?;
         ensure!(problems == 0, "{problems} not updated");
         Ok(())
     }
@@ -580,16 +578,19 @@ impl App {
         Ok(self.plan(repo, commit, found, false)?.map(|change| (change, entry.reference.clone())))
     }
 
-    fn sync(&mut self) -> Result<()> {
+    fn sync(&mut self, ui: &mut Ui) -> Result<()> {
         let mut problems = 0;
         // Removals first, so a mod can move to another source.
         let undeclared = self.records.installed().iter();
         let undeclared = undeclared.filter(|(id, m)| self.records.entry(id, &m.source, &m.path).is_none());
         for id in undeclared.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
-            println!("{id} is installed but no longer in plugins.toml.");
-            if let Err(error) = self.remove(&id) {
+            ui.say(format!("{id} is installed but no longer in plugins.toml."));
+            if let Err(error) = self.remove(ui, &id) {
+                if error.is::<Unanswered>() {
+                    return Err(error);
+                }
                 problems += 1;
-                eprintln!("{error:#}");
+                ui.fail(format!("{error:#}"));
             }
         }
         let mut repos: BTreeMap<String, Repo> = BTreeMap::new();
@@ -604,13 +605,13 @@ impl App {
                             wanted.push((source.name.clone(), commit, found, entry.clone()));
                         } else {
                             problems += 1;
-                            eprintln!("{} is declared twice in plugins.toml", found.id);
+                            ui.fail(format!("{} is declared twice in plugins.toml", found.id));
                         }
                     }
                 }
                 Err(error) => {
                     problems += 1;
-                    eprintln!("{}: {error:#}", source.name);
+                    ui.fail(format!("{}: {error:#}", source.name));
                 }
             }
         }
@@ -631,14 +632,14 @@ impl App {
                 }
                 Err(error) => {
                     problems += 1;
-                    eprintln!("{error:#}");
+                    ui.fail(format!("{error:#}"));
                 }
             }
         }
         if items.is_empty() && problems == 0 {
-            println!("Every mod in plugins.toml is installed.");
+            ui.say("Every mod in plugins.toml is installed.".to_owned());
         }
-        problems += self.review_and_apply(items)?;
+        problems += self.review_and_apply(ui, items)?;
         ensure!(problems == 0, "{problems} not in sync");
         Ok(())
     }
@@ -676,7 +677,7 @@ impl App {
         Ok(found)
     }
 
-    fn list(&self, json: bool) -> Result<()> {
+    fn list(&self, ui: &mut Ui) -> Result<()> {
         let mut rows = vec![];
         let ids = self.profile.mod_ids()?.into_iter().chain(self.records.installed().keys().cloned());
         for id in ids.collect::<BTreeSet<_>>() {
@@ -693,21 +694,20 @@ impl App {
             };
             rows.push((id, state, installed, edits));
         }
-        if json {
-            let rows: Vec<_> = rows
-                .iter()
-                .map(|(id, state, mod_, edits)| {
-                    serde_json::json!({
-                        "id": id,
-                        "state": state,
-                        "source": mod_.map(|m| &m.source),
-                        "path": mod_.map(|m| &m.path),
-                        "commit": mod_.map(|m| &m.commit),
-                        "edits": edits,
-                    })
+        if ui.json {
+            let row = |(id, state, mod_, edits): &(String, &str, Option<&Installed>, String)| {
+                let (view, meta) = self.profile.entry_point(id);
+                json!({
+                    "id": id,
+                    "state": state,
+                    "source": mod_.map(|m| &m.source),
+                    "path": mod_.map(|m| &m.path),
+                    "commit": mod_.map(|m| &m.commit),
+                    "edits": edits,
+                    "open": view.then(|| open_command(id, &meta)).map(|(name, args)| json!({"name": name, "args": args})),
                 })
-                .collect();
-            println!("{}", serde_json::to_string_pretty(&rows)?);
+            };
+            ui.list(rows.iter().map(row).collect());
             return Ok(());
         }
         let shipped = rows.iter().filter(|r| r.1 == "shipped").count();
@@ -722,7 +722,7 @@ impl App {
         Ok(())
     }
 
-    fn remove(&mut self, id: &str) -> Result<()> {
+    fn remove(&mut self, ui: &mut Ui, id: &str) -> Result<()> {
         let Some(installed) = self.records.installed().get(id).cloned() else {
             bail!("Curator does not manage {id}");
         };
@@ -738,17 +738,17 @@ impl App {
         };
         let extra = look()?;
         let layouts = self.profile.layouts_without(id)?;
-        println!("\nRemove {id}\n\n  Deletes  {} files in {}", installed.files.len(), dir.display());
+        let mut facts = vec![("Deletes", format!("{} files in {}", installed.files.len(), dir.display()))];
         for layout in &layouts {
             if layout.removed > 0 {
-                println!("  Layout   {}: takes out {} reference(s)", layout.name, layout.removed);
+                facts.push(("Layout", format!("{}: takes out {} reference(s)", layout.name, layout.removed)));
             }
             if layout.left > 0 {
-                println!("  Layout   {}: {} reference(s) need editing by hand", layout.name, layout.left);
+                facts.push(("Layout", format!("{}: {} reference(s) need editing by hand", layout.name, layout.left)));
             }
         }
         for file in &extra {
-            println!("  Keeps    {}", dir.join(file).display().to_string().escape_debug());
+            facts.push(("Keeps", dir.join(file).display().to_string().escape_debug().to_string()));
         }
         let bound = if installed.keys.is_empty() { self.profile.keys().unwrap_or_default() } else { self.profile.keys()? };
         let bound = keys::parse(&bound);
@@ -757,17 +757,17 @@ impl App {
             .filter(|k| installed.keys.contains(k) || keys::runs(&k.action, id))
             .partition(|k| installed.keys.contains(k));
         for key in &ours {
-            println!("  Shortcut {key} goes too");
+            facts.push(("Shortcut", format!("{key} goes too")));
         }
         for key in theirs {
-            println!("  Keeps    shortcut {key}, which will do nothing");
+            facts.push(("Keeps", format!("shortcut {key}, which will do nothing")));
         }
         let data = self.profile.home.join("data").join(id);
         if data.exists() {
-            println!("  Keeps    {}", data.display());
+            facts.push(("Keeps", data.display().to_string()));
         }
-        if !confirm("Remove?")? {
-            println!("Cancelled. Nothing changed.");
+        let details = Details { id: id.to_owned(), title: format!("Remove {id}"), facts, ..Details::default() };
+        if !ui.approve(Review { question: "Remove?", mods: vec![details], shortcuts: vec![] })? {
             return Ok(());
         }
         ensure!(look()? == extra, "the files changed meanwhile; try again");
@@ -809,17 +809,26 @@ impl App {
             fs::remove_dir_all(&aside)?;
         }
         // `herdr-app ls` leaves out mod panes, so Curator cannot check for one.
-        println!("{id}: removed. If a pane still shows it, close that pane.");
+        ui.say(format!("{id}: removed. If a pane still shows it, close that pane."));
         Ok(())
     }
 }
 
-fn how_to_open(found: &Mod, meta: &serde_json::Value) -> String {
-    if !found.has("main.js") {
-        "It handles links, so there is nothing to open.".to_owned()
-    } else if meta.get("overlay").is_some() {
-        format!("Open it with: herdr-app do mod.open --name {}", found.id)
+/// The Herdr command that shows a mod, and its arguments.
+fn open_command(id: &str, meta: &Value) -> (&'static str, Value) {
+    if meta.get("overlay").is_some() {
+        ("mod.open", json!({"name": id}))
     } else {
-        format!("Open it with: herdr-app do pane.split --direction right --mod {}", found.id)
+        ("pane.split", json!({"direction": "right", "mod": id}))
     }
+}
+
+fn how_to_open(id: &str, view: bool, meta: &Value) -> String {
+    if !view {
+        return "It handles links, so there is nothing to open.".to_owned();
+    }
+    let (name, args) = open_command(id, meta);
+    let args = args.as_object().into_iter().flatten();
+    let args: String = args.map(|(arg, value)| format!(" --{arg} {}", value.as_str().unwrap_or_default())).collect();
+    format!("Open it with: herdr-app do {name}{args}")
 }

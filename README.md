@@ -2,12 +2,13 @@
 
 A plugin manager for [Herdr App](https://herdr.dev). You list mods in `plugins.toml`, and `sync` restores the same commits on another machine.
 
-It is a command line tool for now. A Herdr panel comes next.
+It works from the command line and from a panel in Herdr.
 
 ## Use
 
 ```sh
 cargo install --path .
+herdr-curator init                  # installs the panel
 
 herdr-curator add https://github.com/sodiumsun/agenttrail/tree/main/herdr/agenttrail
 herdr-curator add stefanoginella/herdr-powertools --mod git-panel --mod machine-stats
@@ -19,6 +20,8 @@ herdr-curator sync
 ```
 
 Every change shows its commit, files and effect on your layout, then asks first. Mods run with your user permissions, so look at the files before you approve. `herdr-app check` runs the mod's code, and only after you approve.
+
+For the panel, open the command palette and choose **Curator: Manage Plugins**. Its buttons show their keys. To open it with a shortcut, bind `mod.open:curator` in Herdr's `keys.json`. After you upgrade Curator, `herdr-curator update curator` upgrades the panel too.
 
 If a source has several mods and you name none, `add` lists them and asks.
 
@@ -35,6 +38,10 @@ Packages can suggest shortcuts in a `keys.json`. Curator shows them all and asks
 ## Local folders
 
 `add ~/src/my-mods` copies the folder's mods as they are now, including uncommitted changes and leaving out what `.gitignore` does. Run `sync` after an edit to copy them again. Curator never changes the folder. Its mods are not in `plugins.lock`, so another machine needs its own copy of the folder.
+
+## Scripts
+
+With `--json`, a command prints one object and never prompts. If it needs approval, it changes nothing and returns a `review` with a `digest`. Run the same command again with `--approve DIGEST` to go ahead, or `--decline DIGEST` to skip that step of a `sync`. Add `--keys` to accept the review's free shortcuts. If anything changed in between, the digest no longer counts and you get a new review. The panel works this way.
 
 ## Files
 
