@@ -61,6 +61,9 @@ enum Commands {
     Update {
         /// Mods or sources to update; everything if you name none
         targets: Vec<String>,
+        /// Only show which mods have a newer version
+        #[arg(long)]
+        check: bool,
     },
     /// Make this profile match plugins.toml and plugins.lock
     Sync,
@@ -74,7 +77,7 @@ fn main() {
         Commands::Add { source, subdir, mods } => app.add(&mut ui, &source, subdir, &mods),
         Commands::List => app.list(&mut ui),
         Commands::Remove { id } => app.remove(&mut ui, &id),
-        Commands::Update { targets } => app.update(&mut ui, &targets),
+        Commands::Update { targets, check } => app.update(&mut ui, &targets, check),
         Commands::Sync => app.sync(&mut ui),
     });
     std::process::exit(ui.finish(result));
@@ -185,6 +188,15 @@ fn present(mut found: Mod, local: &BTreeMap<String, String>) -> Mod {
     found
 }
 
+/// Adds the files an entry downloads to its mod.
+fn attach(repo: &Repo, entry: &Entry, commit: &str, locked: &BTreeMap<String, String>, mut found: Mod) -> Result<Mod> {
+    for (file, url) in &entry.download {
+        let url = repo.fill(url, entry.reference.as_deref(), commit)?;
+        repo.download(&mut found, file, &url, locked.get(file))?;
+    }
+    Ok(found)
+}
+
 impl App {
     fn open() -> Result<App> {
         let profile = Profile::open()?;
@@ -267,8 +279,8 @@ impl App {
             let same = installed.commit == commit
                 || installed.files == found.blobs()
                 || (repo.require(&installed.commit).is_ok()
-                    && repo.files(&installed.commit, &installed.path)?.blobs() == found.blobs());
-            if same {
+                    && repo.files(&installed.commit, &installed.path)?.blobs() == found.tracked());
+            if same && installed.download == found.checksums() {
                 return Ok(None);
             }
             personal(&local, installed, &found)?;
@@ -302,7 +314,8 @@ impl App {
         };
         let mut lines = vec![];
         for key in item.repo.suggested_keys(commit, found.package())? {
-            if known.contains(&key) {
+            // The package's other mods can have shortcuts of their own.
+            if known.contains(&key) || !keys::belongs(&found.id, &key) {
                 continue;
             }
             let bound = match bound {
@@ -362,6 +375,7 @@ impl App {
             match self.apply(item, &stage.join(id)) {
                 Ok(()) => match action {
                     Action::TakeOver => ui.say(format!("{id}: now managed at {}.", short(commit))),
+                    Action::Update(old) if old.commit == *commit => ui.say(format!("{id}: updated.")),
                     Action::Update(old) => {
                         ui.say(format!("{id}: updated {} → {}.", short(&old.commit), short(commit)));
                     }
@@ -421,6 +435,10 @@ impl App {
             facts.push(("Layout", self.profile.placement(found, &found.validate(repo)?)));
         }
         facts.extend(suggestions.into_iter().map(|suggestion| ("Shortcut", suggestion)));
+        for download in &found.downloads {
+            facts.push(("Downloads", format!("{} from {}", download.file, download.url)));
+            facts.push(("SHA-256", download.sha256.clone()));
+        }
         if let Some(page) = repo.source.page(commit, found.package()) {
             facts.push(("Instructions", page));
         }
@@ -432,6 +450,10 @@ impl App {
             let files = marked.into_iter().flat_map(|(mark, files)| files.into_iter().map(move |f| (mark, f)));
             // The old files are in the cache unless it was cleared or upstream dropped them.
             let compare = repo.require(&old.commit).is_ok();
+            if compare {
+                let messages = repo.messages(&old.commit, commit, &found.path)?;
+                facts.extend(messages.into_iter().map(|message| ("News", message)));
+            }
             return Ok(Details {
                 title: format!("Update {id}"),
                 id,
@@ -456,6 +478,7 @@ impl App {
             commit: commit.clone(),
             files: found.blobs(),
             install: None,
+            download: found.checksums(),
             keys: self.records.installed().get(id).map(|m| m.keys.clone()).unwrap_or_default(),
         };
         if let Action::TakeOver = action {
@@ -520,7 +543,7 @@ impl App {
         Ok(())
     }
 
-    fn update(&mut self, ui: &mut Ui, targets: &[String]) -> Result<()> {
+    fn update(&mut self, ui: &mut Ui, targets: &[String], check: bool) -> Result<()> {
         let mut chosen = BTreeMap::new();
         for target in targets {
             let source = Source::parse(target).map(|(source, _)| source.name).unwrap_or_default();
@@ -531,6 +554,9 @@ impl App {
         }
         if targets.is_empty() {
             chosen = self.records.installed().clone();
+        }
+        if check {
+            return self.check(ui, &chosen);
         }
         let (theirs, chosen): (BTreeMap<_, _>, BTreeMap<_, _>) = chosen.into_iter().partition(|(_, m)| m.install.is_some());
         let (_, mut problems) = self.run_installers(ui, |id| theirs.contains_key(id), true)?;
@@ -556,14 +582,35 @@ impl App {
         Ok(())
     }
 
-    /// The newest version of an installed mod, if it differs. Asks each source only once.
-    fn newer(
+    /// Shows which mods have a newer version, and changes nothing.
+    fn check(&self, ui: &mut Ui, chosen: &BTreeMap<String, Installed>) -> Result<()> {
+        let (mut repos, mut newest, mut failed) = (BTreeMap::new(), BTreeMap::new(), 0);
+        for (id, installed) in chosen {
+            let found = if installed.install.is_some() {
+                self.newest(id, installed, &mut repos, &mut newest).and_then(|(commit, entry)| {
+                    let command = entry.install.as_deref().unwrap_or_default();
+                    let command = repos[&installed.source].fill(command, entry.reference.as_deref(), &commit)?;
+                    Ok((commit != installed.commit || installed.install != Some(command)).then_some(commit))
+                })
+            } else {
+                let found = self.newer(id, installed, &mut repos, &mut newest);
+                found.map(|found| found.map(|(change, _)| change.commit))
+            };
+            failed += usize::from(found.is_err());
+            ui.checked(id, &installed.commit, found);
+        }
+        ensure!(failed == 0, "{failed} not checked");
+        Ok(())
+    }
+
+    /// The newest commit of an installed mod's source, and its entry. Asks each source only once.
+    fn newest(
         &self,
         id: &str,
         installed: &Installed,
         repos: &mut BTreeMap<String, Repo>,
         newest: &mut BTreeMap<(String, Option<String>), String>,
-    ) -> Result<Option<(Change, Option<String>)>> {
+    ) -> Result<(String, &Entry)> {
         let Installed { source, path, .. } = installed;
         let entry = self.records.entry(id, source, path).context("not in plugins.toml; run `herdr-curator sync`")?;
         if !repos.contains_key(source) {
@@ -574,11 +621,25 @@ impl App {
         if !newest.contains_key(&version) {
             newest.insert(version.clone(), repo.latest(entry.reference.as_deref())?.commit);
         }
-        let commit = &newest[&version];
-        let (mods, _) = repo.discover(commit, path)?;
+        Ok((newest[&version].clone(), entry))
+    }
+
+    /// The newest version of an installed mod, if it differs.
+    fn newer(
+        &self,
+        id: &str,
+        installed: &Installed,
+        repos: &mut BTreeMap<String, Repo>,
+        newest: &mut BTreeMap<(String, Option<String>), String>,
+    ) -> Result<Option<(Change, Option<String>)>> {
+        let (commit, entry) = self.newest(id, installed, repos, newest)?;
+        let Installed { source, path, .. } = installed;
+        let repo = &repos[source];
+        let (mods, _) = repo.discover(&commit, path)?;
         let found = mods.into_iter().find(|m| m.path == *path);
         let found = found.with_context(|| format!("{source} no longer has {path}; remove it, or add its new place"))?;
-        Ok(self.plan(repo, commit, found, false)?.map(|change| (change, entry.reference.clone())))
+        let found = attach(repo, entry, &commit, &BTreeMap::new(), found)?;
+        Ok(self.plan(repo, &commit, found, false)?.map(|change| (change, entry.reference.clone())))
     }
 
     fn sync(&mut self, ui: &mut Ui) -> Result<()> {
@@ -646,6 +707,8 @@ impl App {
         }
         problems += self.review_and_apply(ui, items)?;
         ensure!(problems == 0, "{problems} not in sync");
+        // A script that runs sync must not go on as if the mods were there.
+        ensure!(!ui.declined, "not in sync, because you said no");
         Ok(())
     }
 
@@ -694,11 +757,12 @@ impl App {
             }
             _ => repo.latest(entry.reference.as_deref())?.commit,
         };
+        let command = &repo.fill(command, entry.reference.as_deref(), &commit)?;
         let home = self.profile.home.clone();
         let present = |id: &String| ["main.js", "link.js"].iter().any(|f| home.join("mods").join(id).join(f).is_file());
         let ran = |id: &String| {
             let installed = self.records.installed().get(id);
-            installed.is_some_and(|m| m.commit == commit && m.install.as_deref() == Some(command))
+            installed.is_some_and(|m| m.commit == commit && m.install.as_ref() == Some(command))
         };
         if ids.iter().all(|id| present(id) && ran(id)) {
             return Ok(false);
@@ -723,6 +787,7 @@ impl App {
         let files = match old {
             Some(old) => {
                 facts.push(("Replaces", old.commit.clone()));
+                facts.extend(repo.messages(&old.commit, &commit, "")?.into_iter().map(|message| ("News", message)));
                 let before = repo.files(&old.commit, "")?.blobs();
                 scripts.filter(|f| before.get(&f.path) != Some(&f.blob)).map(|f| ("changed", f.path.clone())).collect()
             }
@@ -768,7 +833,8 @@ impl App {
                 path: String::new(),
                 commit: commit.clone(),
                 files: BTreeMap::new(),
-                install: Some(command.to_owned()),
+                install: Some(command.clone()),
+                download: BTreeMap::new(),
                 keys: vec![],
             };
             self.records.add(id, installed, "", entry.reference.as_deref())?;
@@ -800,13 +866,15 @@ impl App {
             let (mods, _) = repo.discover(&lock.commit, &lock.path)?;
             let locked = mods.into_iter().find(|m| m.path == lock.path && m.id == lock.id);
             let locked = locked.with_context(|| format!("{} is not at {} in {}", lock.id, lock.path, short(&lock.commit)))?;
-            found.push((lock.commit.clone(), locked));
+            found.push((lock.commit.clone(), attach(repo, entry, &lock.commit, &lock.download, locked)?));
         }
         let new: Vec<_> = entry.mods.iter().flatten().filter(|id| !locked.iter().any(|l| l.id == **id)).cloned().collect();
         if !new.is_empty() || (entry.mods.is_none() && locked.is_empty()) {
             let at = repo.latest(entry.reference.as_deref())?;
             let (mods, skipped) = repo.discover(&at.commit, &subdir)?;
-            found.extend(select(mods, &skipped, &new)?.into_iter().map(|m| (at.commit.clone(), m)));
+            for new in select(mods, &skipped, &new)? {
+                found.push((at.commit.clone(), attach(repo, entry, &at.commit, &BTreeMap::new(), new)?));
+            }
         }
         Ok(found)
     }
@@ -839,7 +907,7 @@ impl App {
                     "path": mod_.map(|m| &m.path),
                     "commit": mod_.map(|m| &m.commit),
                     "edits": edits,
-                    "open": view.then(|| open_command(id, &meta)).map(|(name, args)| json!({"name": name, "args": args})),
+                    "open": view && is_window(&meta),
                 })
             };
             ui.list(rows.iter().map(row).collect());
@@ -970,21 +1038,18 @@ impl App {
     }
 }
 
-/// The Herdr command that shows a mod, and its arguments.
-fn open_command(id: &str, meta: &Value) -> (&'static str, Value) {
-    if meta.get("overlay").is_some() {
-        ("mod.open", json!({"name": id}))
-    } else {
-        ("pane.split", json!({"direction": "right", "mod": id}))
-    }
+/// Whether a mod is a window of its own. Others are parts of a layout, or show something only when
+/// another mod or a shortcut opens them.
+fn is_window(meta: &Value) -> bool {
+    meta["overlay"]["kind"] == "window" && meta["overlay"]["frame"] != "none"
 }
 
 fn how_to_open(id: &str, view: bool, meta: &Value) -> String {
     if !view {
         return "It handles links, so there is nothing to open.".to_owned();
     }
-    let (name, args) = open_command(id, meta);
-    let args = args.as_object().into_iter().flatten();
-    let args: String = args.map(|(arg, value)| format!(" --{arg} {}", value.as_str().unwrap_or_default())).collect();
-    format!("Open it with: herdr-app do {name}{args}")
+    if is_window(meta) {
+        return format!("Open it with: herdr-app do mod.open --name {id}");
+    }
+    format!("If it is a panel, try: herdr-app do pane.split --direction right --mod {id}")
 }

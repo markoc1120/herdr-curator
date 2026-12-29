@@ -110,12 +110,22 @@ pub struct File {
     mode: String,
 }
 
+/// A file that is not in the repository.
+#[derive(Clone)]
+pub struct Download {
+    pub file: String,
+    pub url: String,
+    pub sha256: String,
+}
+
 /// One `mods/<id>/` folder at one commit.
 #[derive(Clone)]
 pub struct Mod {
     pub id: String,
     pub path: String,
     pub files: Vec<File>,
+    /// Which of the files were downloaded.
+    pub downloads: Vec<Download>,
 }
 
 impl Mod {
@@ -125,6 +135,19 @@ impl Mod {
 
     pub fn blobs(&self) -> BTreeMap<String, String> {
         self.files.iter().map(|f| (f.path.clone(), f.blob.clone())).collect()
+    }
+
+    /// The SHA-256 of each downloaded file.
+    pub fn checksums(&self) -> BTreeMap<String, String> {
+        let present = self.downloads.iter().filter(|d| self.has(&d.file));
+        present.map(|d| (d.file.clone(), d.sha256.clone())).collect()
+    }
+
+    /// The files that are in the repository.
+    pub fn tracked(&self) -> BTreeMap<String, String> {
+        let mut blobs = self.blobs();
+        blobs.retain(|file, _| self.downloads.iter().all(|d| d.file != *file));
+        blobs
     }
 
     /// The folder that holds `mods/`, where a package keeps its keys.json and instructions.
@@ -283,6 +306,27 @@ impl Repo {
         Ok(String::from_utf8(commit)?.trim().to_owned())
     }
 
+    /// What the authors said about the commits an update brings to a folder, newest first.
+    pub fn messages(&self, from: &str, to: &str, path: &str) -> Result<Vec<String>> {
+        if is_snapshot(&self.source.name) {
+            return Ok(vec![]);
+        }
+        let mut log = self.git();
+        log.args(["log", "--no-merges", "--format=%s", &format!("{from}..{to}")]);
+        if !path.is_empty() {
+            log.args(["--", path]);
+        }
+        let log = output(&mut log)?;
+        let log = String::from_utf8_lossy(&log);
+        let mut messages: Vec<_> = log.lines().map(|line| line.replace(char::is_control, "")).collect();
+        let more = messages.len().saturating_sub(10);
+        if more > 0 {
+            messages.truncate(10);
+            messages.push(format!("and {more} older"));
+        }
+        Ok(messages)
+    }
+
     /// A command that prints what changed in one folder between two commits.
     pub fn diff_command(&self, from: &str, to: &str, path: &str) -> Vec<String> {
         let dir = self.dir.to_string_lossy();
@@ -334,12 +378,79 @@ impl Repo {
         }
         self.fetch()?;
         if let Some(name) = reference {
-            let commit = self.named(name).with_context(|| format!("{} has no {name:?}", self.source.name))?;
+            let release = if name.contains('*') { self.releases(name, None)?.into_iter().next() } else { None };
+            let commit = self.named(release.as_deref().unwrap_or(name)).with_context(|| format!("{} has no {name:?}", self.source.name))?;
             return Ok(Resolved { commit, reference: Some(name.to_owned()), subdir });
         }
         let (commit, _) = self.head()?;
         self.require(&commit)?;
         Ok(Resolved { commit, reference: None, subdir })
+    }
+
+    /// The tags matching a pattern, newest version first. Previews count only if the pattern has a `-`.
+    fn releases(&self, pattern: &str, commit: Option<&str>) -> Result<Vec<String>> {
+        let mut tag = self.git();
+        tag.args(["-c", "versionsort.suffix=-", "tag", "--sort=-version:refname", "--list", pattern]);
+        if let Some(commit) = commit {
+            tag.args(["--points-at", commit]);
+        }
+        let tags = String::from_utf8(output(&mut tag)?)?;
+        Ok(tags.lines().filter(|tag| pattern.contains('-') || !tag.contains('-')).map(str::to_owned).collect())
+    }
+
+    /// Puts the version that a commit is into a command or URL, in place of `{ref}`.
+    pub fn fill(&self, template: &str, reference: Option<&str>, commit: &str) -> Result<String> {
+        if !template.contains("{ref}") {
+            return Ok(template.to_owned());
+        }
+        let mut version = reference.context("{ref} needs a ref in plugins.toml")?.to_owned();
+        if version.contains('*') {
+            let mut releases = self.releases(&version, Some(commit))?;
+            if releases.is_empty() {
+                // The cache can have the commit from before it was released.
+                self.fetch()?;
+                releases = self.releases(&version, Some(commit))?;
+            }
+            let found = releases.into_iter().next();
+            version = found.with_context(|| format!("{commit} is not a release that matches {version:?}"))?;
+        }
+        // The version comes from the author and can end up in a shell command.
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_.+/".contains(c);
+        ensure!(version.chars().all(plain) && !version.starts_with('-'), "{version:?} is not a plain version name");
+        Ok(template.replace("{ref}", &version))
+    }
+
+    /// Adds a file from a URL to a mod. The cache keeps it as a Git object, like the mod's other files.
+    pub fn download(&self, found: &mut Mod, file: &str, url: &str, locked: Option<&String>) -> Result<()> {
+        ensure!(!found.has(file), "{} already has a file {file}", found.id);
+        let kept = format!("refs/curator/{}", hash(url.as_bytes())?);
+        let find = || -> Result<Option<(String, String)>> {
+            let refs = output(self.git().args(["for-each-ref", "--format=%(objectname) %(refname:lstrip=3)", &kept]))?;
+            let refs = String::from_utf8(refs)?;
+            Ok(refs.lines().next().and_then(|line| line.split_once(' ')).map(|(blob, sum)| (blob.to_owned(), sum.to_owned())))
+        };
+        if find()?.is_none() {
+            let temp = self.dir.join("download");
+            let mut curl = Command::new("curl");
+            curl.args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https,file", "--connect-timeout", "30"]);
+            let done = curl.arg("--output").arg(&temp).args(["--url", url]).output().context("cannot run curl")?;
+            ensure!(done.status.success(), "cannot download {url}: {}", String::from_utf8_lossy(&done.stderr).trim());
+            let sum = Command::new("sha256sum").stdin(fs::File::open(&temp)?).output().context("cannot run sha256sum")?;
+            let sum = String::from_utf8(sum.stdout)?;
+            let sum = sum.split(' ').next().filter(|sum| sum.len() == 64).context("sha256sum failed")?;
+            let blob = String::from_utf8(output(self.git().args(["hash-object", "-w", "--no-filters", "--"]).arg(&temp))?)?;
+            output(self.git().args(["update-ref", &format!("{kept}/{sum}"), blob.trim()]))?;
+            fs::remove_file(&temp)?;
+        }
+        let (blob, sha256) = find()?.context("the download is not in the cache")?;
+        ensure!(
+            locked.is_none_or(|locked| *locked == sha256),
+            "{url} is not the file in plugins.lock; run `herdr-curator update {}` to review it",
+            found.id
+        );
+        found.files.push(File { path: file.to_owned(), blob, mode: "100755".to_owned() });
+        found.downloads.push(Download { file: file.to_owned(), url: url.to_owned(), sha256 });
+        Ok(())
     }
 
     /// The default branch's commit and name, as the remote reports them now.
@@ -410,7 +521,7 @@ impl Repo {
         for (path, mut files) in folders {
             files.retain(|f| !GENERATED.contains(&f.path.as_str()));
             let id = path.rsplit('/').next().unwrap_or_default().to_owned();
-            let found = Mod { id, path: path.to_owned(), files };
+            let found = Mod { id, path: path.to_owned(), files, downloads: vec![] };
             if !found.has("mod.json") {
                 skipped.push(format!("{path}: no mod.json"));
             } else if !found.has("main.js") && !found.has("link.js") {
@@ -430,7 +541,7 @@ impl Repo {
         }
         files.retain(|f| !GENERATED.contains(&f.path.as_str()));
         let id = path.rsplit('/').next().unwrap_or_default().to_owned();
-        Ok(Mod { id, path: path.to_owned(), files })
+        Ok(Mod { id, path: path.to_owned(), files, downloads: vec![] })
     }
 
     /// The commit, `from` or older, whose copy of the folder has the lowest `distance`; the newest wins a tie.

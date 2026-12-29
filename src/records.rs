@@ -31,6 +31,9 @@ pub struct Entry {
     pub mods: Option<Vec<String>>,
     /// The author's own installer: a shell command, run in a copy of the repository.
     pub install: Option<String>,
+    /// Files the repository lacks, such as a built program, and where to download them.
+    #[serde(default)]
+    pub download: BTreeMap<String, String>,
 }
 
 impl Entry {
@@ -39,6 +42,10 @@ impl Entry {
             let plain = self.source.is_some() && self.subdir.is_empty();
             let named = self.mods.as_ref().is_some_and(|mods| !mods.is_empty());
             ensure!(plain && named, "a [[plugin]] with install needs source and mods, and has no subdir");
+        }
+        if !self.download.is_empty() {
+            let one = self.source.is_some() && self.mods.as_ref().is_some_and(|mods| mods.len() == 1);
+            ensure!(one && self.install.is_none(), "a [[plugin]] with download needs source and one mod, and no install");
         }
         match (&self.source, &self.path) {
             (Some(source), None) => {
@@ -75,6 +82,9 @@ pub struct Locked {
     pub source: String,
     pub path: String,
     pub commit: String,
+    /// The SHA-256 of each downloaded file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub download: BTreeMap<String, String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -92,6 +102,9 @@ pub struct Installed {
     /// The installer that made this mod. Its files are not Curator's: `path` and `files` are empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<String>,
+    /// The SHA-256 of each downloaded file. `files` has them too.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub download: BTreeMap<String, String>,
     /// Shortcuts Curator added to keys.json.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<Key>,
@@ -181,6 +194,7 @@ impl Records {
                 source: mod_.source.clone(),
                 path: mod_.path.clone(),
                 commit: mod_.commit.clone(),
+                download: mod_.download.clone(),
             });
             self.lock.mods.sort_by(|a, b| a.id.cmp(&b.id));
         }

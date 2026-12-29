@@ -3,7 +3,7 @@
 use crate::source::hash;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, Write};
@@ -50,6 +50,8 @@ struct Report {
     installed: Vec<Value>,
     choose: Vec<Choice>,
     review: Option<Pending>,
+    /// What `update --check` found: an id with its newer commit, if any, or an error.
+    updates: Vec<Value>,
     messages: Vec<String>,
     errors: Vec<String>,
 }
@@ -72,6 +74,8 @@ pub struct Ui {
     keys: bool,
     /// Answers by review digest, in JSON mode.
     answers: BTreeMap<String, bool>,
+    /// Whether the user said no to a review in the terminal.
+    pub declined: bool,
     report: Report,
 }
 
@@ -92,7 +96,7 @@ impl Ui {
     pub fn new(json: bool, keys: bool, approve: Vec<String>, decline: Vec<String>) -> Ui {
         let approve = approve.into_iter().map(|digest| (digest, true));
         let answers = approve.chain(decline.into_iter().map(|digest| (digest, false))).collect();
-        Ui { json, keys, answers, report: Report::default() }
+        Ui { json, keys, answers, declined: false, report: Report::default() }
     }
 
     pub fn say(&mut self, text: String) {
@@ -105,6 +109,21 @@ impl Ui {
 
     pub fn list(&mut self, rows: Vec<Value>) {
         self.report.installed = rows;
+    }
+
+    /// Reports the newer commit of a mod, if there is one.
+    pub fn checked(&mut self, id: &str, now: &str, found: Result<Option<String>>) {
+        let error = found.as_ref().err().map(|error| format!("{error:#}"));
+        let commit = found.unwrap_or_default();
+        if self.json {
+            self.report.updates.push(json!({"id": id, "commit": commit, "error": error}));
+        } else if let Some(error) = error {
+            self.fail(format!("{id}: {error}"));
+        } else if let Some(commit) = commit {
+            self.say(format!("{id} has an update: {now:.7} → {commit:.7}"));
+        } else {
+            self.say(format!("{id} is up to date."));
+        }
     }
 
     /// Asks which mods of a collection to install.
@@ -131,6 +150,7 @@ impl Ui {
             review.print();
             let approved = yes(review.question)?;
             if !approved {
+                self.declined = true;
                 println!("Cancelled. Nothing changed.");
             }
             return Ok(approved);

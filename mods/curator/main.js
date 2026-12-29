@@ -32,6 +32,8 @@ export default class Curator extends View {
     this.source = InputState.new({ placeholder: "owner/repo, a GitHub URL or a local folder" });
     this.source.on("submit", (_e, cx) => this.add(cx));
     this.rows = [];
+    /** What is known about newer versions, by mod id. */
+    this.updates = {};
     this.shipped = 0;
     this.messages = [];
     this.errors = [];
@@ -47,17 +49,23 @@ export default class Curator extends View {
 
   show(view) {
     this.view = view;
-    this.at = 0;
-    this.scroll.scroll_to_item(0);
+    this.at = view === "list" ? Math.max(0, this.rows.findIndex((row) => row.id === this.selected)) : 0;
+    this.scroll.scroll_to_item(this.at);
   }
 
-  async reload(select) {
+  async reload(select = this.selected) {
     const reply = await curator("list", [], []);
+    const before = this.rows.length ? new Map(this.rows.map((row) => [row.id, row.commit])) : null;
     const rows = reply.installed ?? [];
     this.errors.push(...(reply.errors ?? []));
     this.rows = rows.filter((row) => row.state !== "shipped").sort((a, b) => !a.source - !b.source);
     this.shipped = rows.length - this.rows.length;
-    this.at = Math.max(0, this.rows.findIndex((row) => row.id === select));
+    for (const row of this.rows) {
+      if (before && before.get(row.id) !== row.commit) this.updates[row.id] = { done: before.has(row.id) ? "updated" : "installed" };
+    }
+    const at = this.rows.findIndex((row) => row.id === select);
+    // The row of a removed mod is gone, so the next one takes its place.
+    this.at = Math.max(0, at < 0 ? Math.min(this.at, this.rows.length - 1) : at);
     this.scroll.scroll_to_item(this.at);
   }
 
@@ -66,10 +74,12 @@ export default class Curator extends View {
     if (this.busy) return;
     this.busy = busy;
     this.command = command;
+    if (this.view === "list") this.selected = this.rows[this.at]?.id;
     cx.notify();
     cx.spawn(async (cx) => {
       const reply = await curator(command.name, [...command.options, ...answers], command.operands);
-      this.messages = reply.messages ?? [];
+      // The rows show how an update went.
+      this.messages = command.name === "update" ? [] : reply.messages ?? [];
       this.errors = reply.errors ?? [];
       this.handle.focus();
       if (reply.choose?.length) {
@@ -90,6 +100,7 @@ export default class Curator extends View {
   }
 
   openAdd(cx) {
+    this.selected = this.rows[this.at]?.id;
     this.messages = [];
     this.errors = [];
     this.show("add");
@@ -116,9 +127,28 @@ export default class Curator extends View {
     this.start(cx, "Preparing a review", { ...this.command, options: ids.flatMap((id) => ["--mod", id]) });
   }
 
-  update(cx, id) {
-    const operands = id ? [id] : [];
-    this.start(cx, "Looking for updates", { name: "update", options: [], operands, declined: [], select: id });
+  /** Marks the rows that have a newer version. Once they are marked, reviews those updates. */
+  update(cx, rows) {
+    if (this.busy) return;
+    const found = rows.filter((row) => this.updates[row.id]?.commit).map((row) => row.id);
+    if (found.length) {
+      this.start(cx, "Preparing a review", { name: "update", options: [], operands: found, declined: [] });
+      return;
+    }
+    const ids = rows.filter((row) => row.source).map((row) => row.id);
+    if (!ids.length) return;
+    this.busy = "Looking for updates";
+    this.errors = [];
+    for (const id of ids) this.updates[id] = { checking: true };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const reply = await curator("update", ["--check"], ids);
+      for (const id of ids) delete this.updates[id];
+      for (const update of reply.updates ?? []) this.updates[update.id] = update;
+      if (!reply.updates?.length) this.errors = reply.errors ?? [];
+      this.busy = null;
+      cx.notify();
+    });
   }
 
   sync(cx) {
@@ -139,7 +169,7 @@ export default class Curator extends View {
   }
 
   cancel(cx) {
-    this.messages = ["Cancelled."];
+    this.messages = [];
     this.errors = [];
     this.show("list");
     this.handle.focus();
@@ -147,9 +177,9 @@ export default class Curator extends View {
   }
 
   open(row) {
-    if (!row?.open) return;
+    if (!row?.open || row.id === "curator") return;
     closeOverlay(props().overlay);
-    run(row.open.name, row.open.args);
+    run("mod.open", { name: row.id });
   }
 
   /** Everything in the review, one entry per row. */
@@ -238,7 +268,7 @@ export default class Curator extends View {
       list: {
         a: () => this.openAdd(cx),
         enter: () => this.open(item),
-        u: () => (shift ? this.update(cx) : item?.source && this.update(cx, item.id)),
+        u: () => this.update(cx, shift ? this.rows : [item]),
         s: () => this.sync(cx),
         x: () => item?.source && this.remove(cx, item.id),
       },
@@ -292,19 +322,20 @@ export default class Curator extends View {
       file: this.preview?.title,
     };
     return h_flex().h(42).flex_none().px(14).items_center().gap(10).border_b(1).border_color(t.border)
-      .child(div().flex_1().min_w(0).truncate().font_semibold().child(titles[this.view] ?? ""))
+      .child(div().flex_none().max_w(480).truncate().font_semibold().child(titles[this.view] ?? ""))
+      // Results go here, so the list below never moves.
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(this.busy ? "" : this.messages.join(" · ")))
       .when(Boolean(this.busy), (el) => el.child(div().text_size(12).text_color(t.working).child(`${this.busy}…`)))
       .child(div().text_size(11).text_color(t.dim).child(this.busy || this.view === "list" ? "Esc closes" : "Esc goes back"));
   }
 
   notes(t) {
-    if (!this.messages.length && !this.errors.length) return [];
-    const line = (text, color) => div().flex_none().text_size(12).text_color(color).child(text);
-    const long = [...this.errors, ...this.messages].join("\n");
+    if (!this.errors.length) return [];
+    const long = this.errors.join("\n");
     return [
       v_flex().id("notes").flex_none().px(14).py(8).gap(3).border_b(1).border_color(t.border)
         .when(long.length > 600 || long.split("\n").length > 7, (el) => el.h(150).overflow_y_scrollbar())
-        .children([...this.errors.map((text) => line(text, t.blocked)), ...this.messages.map((text) => line(text, t.muted))]),
+        .children(this.errors.map((text) => div().flex_none().text_size(12).text_color(t.blocked).child(text))),
     ];
   }
 
@@ -345,22 +376,36 @@ export default class Curator extends View {
       });
   }
 
+  /** What the row says about newer versions, and its color. */
+  news(t, id) {
+    const update = this.updates[id];
+    if (!update) return ["", t.dim];
+    if (update.checking) return ["checking…", t.working];
+    if (update.done) return [update.done, t.done];
+    if (update.error) return ["check failed", t.blocked];
+    return update.commit ? ["update available", t.accent] : ["up to date", t.dim];
+  }
+
   list(t) {
     const color = { managed: t.done, installer: t.done, edited: t.blocked, missing: t.blocked, unmanaged: t.dim };
-    const rows = this.rows.map((row, i) =>
-      this.row(t, `mod-${row.id}`, i)
+    const rows = this.rows.map((row, i) => {
+      const [news, newsColor] = this.news(t, row.id);
+      return this.row(t, `mod-${row.id}`, i)
         .child(div().w(180).flex_none().truncate().font_medium().child(row.id))
         .child(div().w(80).flex_none().text_size(12).text_color(color[row.state]).child(row.source?.startsWith("/") && row.state === "managed" ? "local" : row.state))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(row.edits || row.source || ""))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(row.commit?.slice(0, 7) ?? "")));
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(row.edits || this.updates[row.id]?.error || row.source || ""))
+        .child(div().w(100).flex_none().text_size(12).text_color(newsColor).child(news))
+        .child(div().w(50).flex_none().text_size(11).text_color(t.dim).child(row.commit?.slice(0, 7) ?? ""));
+    });
     const row = this.rows[this.at];
+    const hint = this.rows.some((row) => this.updates[row.id]?.commit) ? "Press Update again to review" : `${this.shipped} more came with Herdr`;
     return v_flex().flex_1().min_h(0)
       .child(this.scroller(rows))
-      .child(this.footer(t, this.shipped > 0 ? `${this.shipped} more came with Herdr` : "",
-        row?.open && this.button(t, "open", "Open", "enter", () => this.open(row)),
+      .child(this.footer(t, hint,
+        row?.open && row.id !== "curator" && this.button(t, "open", "Open", "enter", () => this.open(row)),
         row?.source && this.button(t, "remove", "Remove", "x", (cx) => this.remove(cx, row.id)),
-        row?.source && this.button(t, "update", "Update", "u", (cx) => this.update(cx, row.id)),
-        this.button(t, "update-all", "Update all", "shift u", (cx) => this.update(cx)),
+        row?.source && this.button(t, "update", "Update", "u", (cx) => this.update(cx, [row])),
+        this.button(t, "update-all", "Update all", "shift u", (cx) => this.update(cx, this.rows)),
         this.button(t, "sync", "Sync", "s", (cx) => this.sync(cx)),
         this.button(t, "add", "Add", "a", (cx) => this.openAdd(cx), true)));
   }

@@ -571,7 +571,7 @@ fn only_free_shortcuts_are_added_and_only_those_are_removed() {
 
     let text = world.run("y\nn\n", &["add", &world.repo()]).ok();
     assert!(text.contains("alt-t → mod.open:demo (global), not added: already runs tab.new"), "{text}");
-    assert!(text.contains("alt-s → tab.close (global), not added: it does not run demo"), "{text}");
+    assert!(!text.contains("alt-s"), "{text}");
     assert_eq!(world.read("a/keys.json"), KEYS);
     world.run("y\n", &["remove", "demo"]).ok();
 
@@ -671,7 +671,7 @@ fn sync_follows_the_lock_and_offers_to_remove_undeclared_mods() {
     world.run("y\n", &["remove", "other"]).ok();
     world.demo("three");
     copy("x", "y");
-    let text = world.run_in("b", "y", "n\nn\n", &["sync"]).ok();
+    let text = world.run_in("b", "y", "n\nn\n", &["sync"]).fails("you said no");
     assert!(text.contains("other is installed but no longer in plugins.toml") && text.contains("Update demo"), "{text}");
     assert!(world.path("b/mods/other/main.js").exists());
     assert_eq!(world.read("b/mods/demo/main.js"), "one");
@@ -736,7 +736,7 @@ fn json_installs_only_the_review_that_was_approved() {
     assert_eq!((&reply["review"], &reply["messages"]), (&Value::Null, &json!(["demo: installed."])));
     assert_eq!((world.read("a/mods/demo/main.js"), world.read("a/keys.json")), ("two".into(), KEYS.into()));
     let row = &world.list("a", "x")["demo"];
-    assert_eq!(row["open"], json!({"name": "pane.split", "args": {"direction": "right", "mod": "demo"}}));
+    assert_eq!(row["open"], false);
     assert_ne!(row["commit"], json!(commit));
 
     let reply = world.json(&["remove", "demo"]);
@@ -817,6 +817,117 @@ fn hand_written_config_keeps_its_comments_order_and_symlink() {
     assert!(world.path("x/config/herdr-curator/plugins.toml").is_symlink());
 }
 
+#[test]
+fn an_update_shows_the_commit_messages_for_that_mod() {
+    let world = World::new();
+    world.demo("one");
+    world.run("y\n", &["add", &world.repo()]).ok();
+    let write_as = |path: &str, text: &str, message: &str| {
+        write(&world.path("repo").join(path), text);
+        world.git(&["add", "-A"]);
+        world.git(&["commit", "-q", "-m", message]);
+    };
+    write_as("README.md", "two", "docs: not about the mod");
+    write_as("mods/demo/main.js", "two", "fix: a \u{1b}[31mreal reason\n\nWith a body.");
+    let text = world.run("n\n", &["update"]).ok();
+    assert!(text.contains("News         fix: a [31mreal reason\n"), "{text}");
+    assert!(!text.contains("not about the mod") && !text.contains("With a body"), "{text}");
+
+    (0..12).for_each(|i| write_as("mods/demo/main.js", &format!("v{i}"), &format!("change {i}")));
+    let text = world.run("n\n", &["update"]).ok();
+    assert!(text.contains("change 11\n") && !text.contains("change 1\n") && text.contains("and 3 older"), "{text}");
+}
+
+impl World {
+    fn release(&self, version: &str, program: &str) {
+        self.demo(version);
+        self.git(&["tag", version]);
+        write(&self.path("dist").join(version).join("tool"), program);
+    }
+
+    fn follow_releases(&self) {
+        let (source, dist) = (self.repo(), self.path("dist"));
+        let toml = format!(
+            "[[plugin]]\nsource = \"{source}\"\nref = \"v*\"\nmods = [\"demo\"]\ndownload = {{ tool = \"file://{}/{{ref}}/tool\" }}\n",
+            dist.display()
+        );
+        write(&self.path("x/config/herdr-curator/plugins.toml"), &toml);
+    }
+}
+
+#[test]
+fn a_mod_and_its_program_follow_releases_together() {
+    let world = World::new();
+    world.release("v1.9.0", "nine");
+    world.release("v1.10.0", "ten");
+    world.release("v2.0.0-rc1", "preview");
+    world.demo("unreleased");
+    world.follow_releases();
+    let text = world.run("y\n", &["sync"]).ok();
+    let sum = "e4432baa90819aaef51d2a7f8e148bf7e679610f3173752fabb4dcb2d0f418d3";
+    assert!(text.contains("v1.10.0/tool") && text.contains(sum), "{text}");
+    assert_eq!((world.read("a/mods/demo/main.js"), world.read("a/mods/demo/tool")), ("v1.10.0".into(), "ten".into()));
+    assert_eq!(fs::metadata(world.path("a/mods/demo/tool")).unwrap().permissions().mode() & 0o111, 0o111);
+    assert_eq!(world.list("a", "x")["demo"]["state"], "managed");
+    assert!(world.run("", &["sync"]).ok().contains("Every mod in plugins.toml is installed."));
+    assert!(world.run("", &["update"]).ok().contains("demo is up to date."));
+
+    // The program alone can change in a release.
+    world.git(&["commit", "-q", "--allow-empty", "-m", "release"]);
+    world.git(&["tag", "v1.11.0", "v1.10.0^{}"]);
+    world.git(&["tag", "-d", "v1.10.0"]);
+    write(&world.path("dist/v1.11.0/tool"), "eleven");
+    world.run("y\n", &["update"]).ok();
+    assert_eq!(world.read("a/mods/demo/tool"), "eleven");
+
+    world.run("y\n", &["remove", "demo"]).ok();
+    assert!(!world.path("a/mods/demo").exists());
+}
+
+#[test]
+fn a_download_must_match_the_lock() {
+    let world = World::new();
+    world.release("v1.0.0", "good");
+    world.follow_releases();
+    world.run("y\n", &["sync"]).ok();
+    fs::remove_dir_all(world.path("x/cache")).unwrap();
+    write(&world.path("dist/v1.0.0/tool"), "swapped");
+    world.profile("b");
+    world.run_in("b", "x", "y\n", &["sync"]).fails("is not the file in plugins.lock");
+    assert!(!world.path("b/mods/demo").exists());
+
+    let toml = world.read("x/config/herdr-curator/plugins.toml").replace("/tool\"", "/absent\"");
+    write(&world.path("x/config/herdr-curator/plugins.toml"), &toml);
+    world.run("y\n", &["update"]).fails("cannot download");
+}
+
+#[test]
+fn a_download_can_be_added_to_an_installed_mod() {
+    let world = World::new();
+    world.release("v1.0.0", "good");
+    world.run("y\n", &["add", &world.repo()]).ok();
+    // As a setup script would have put it there.
+    write(&world.path("a/mods/demo/tool"), "good");
+    world.follow_releases();
+    world.run("y\n", &["sync"]).ok();
+    assert!(world.read("x/config/herdr-curator/plugins.lock").contains("[mod.download]\ntool = "));
+    write(&world.path("a/mods/demo/tool"), "edited");
+    assert_eq!(world.list("a", "x")["demo"]["edits"], "tool");
+}
+
+#[test]
+fn a_release_name_cannot_add_to_the_command() {
+    let world = World::new();
+    world.commit(&[("setup.sh", INSTALLER), ("README.md", "one")]);
+    world.git(&["tag", "v1;touch$IFS$HOME"]);
+    world.installer("{ref}", "ref = \"v*\"\n");
+    world.run("y\n", &["sync"]).fails("is not a plain version name");
+    world.git(&["tag", "v2"]);
+    world.run("y\n", &["sync"]).ok();
+    assert_eq!(world.read("checks"), "v2\n");
+    assert!(world.run("", &["update", "--check"]).ok().contains("native is up to date."));
+}
+
 const INSTALLER: &str = r#"#!/bin/sh
 echo "noise from the installer"
 [ "$1" = --fail ] && { echo "no network" >&2; exit 3; }
@@ -842,7 +953,7 @@ fn an_installer_runs_only_after_approval_and_only_when_needed() {
     let first = world.commit(&[("setup.sh", INSTALLER), ("README.md", "one")]);
     world.installer("v1", "");
     let before = world.state();
-    let text = world.run("n\n", &["sync"]).ok();
+    let text = world.run("n\n", &["sync"]).fails("you said no");
     for shown in ["sh setup.sh v1", &first, "cannot undo it", "setup.sh"] {
         assert!(text.contains(shown), "{shown}:\n{text}");
     }
@@ -924,4 +1035,37 @@ fn an_installer_and_curator_do_not_share_a_mod() {
 
     world.installer("v1", "subdir = \"mods\"\n");
     world.run("", &["list"]).fails("needs source and mods, and has no subdir");
+}
+
+#[test]
+fn checking_for_updates_changes_nothing() {
+    let world = World::new();
+    let first = world.demo("one");
+    world.commit(&[("setup.sh", INSTALLER)]);
+    world.installer("v1", "");
+    world.run("y\n", &["sync"]).ok();
+    world.run("y\n", &["add", &world.repo(), "--mod", "demo"]).ok();
+    let locked = world.read("x/config/herdr-curator/plugins.lock");
+    assert!(!locked.contains(&first));
+    assert!(world.run("", &["update", "--check"]).ok().contains("demo is up to date."));
+
+    // A commit that does not touch the mod is no update for it, but an installer may use any file.
+    let other = world.commit(&[("README.md", "two")]);
+    let report = world.json(&["update", "--check"]);
+    let expected = json!([{"id": "demo", "commit": null, "error": null}, {"id": "native", "commit": other, "error": null}]);
+    assert_eq!(report["updates"], expected);
+
+    let newest = world.demo("two");
+    let before = world.state();
+    let report = world.json(&["update", "--check", "demo"]);
+    assert_eq!(report["updates"], json!([{"id": "demo", "commit": newest, "error": null}]));
+    assert!(world.run("", &["update", "--check"]).ok().contains(&format!("→ {}", &newest[..7])));
+
+    // One mod that cannot be checked does not hide the others.
+    write(&world.path("a/mods/demo/main.js"), "mine");
+    let report = world.json(&["update", "--check"]);
+    assert!(report["updates"][0]["error"].as_str().unwrap().contains("local edits: main.js"), "{report}");
+    assert_eq!(report["updates"][1]["commit"], json!(newest));
+    write(&world.path("a/mods/demo/main.js"), "one");
+    assert_eq!(world.state(), before);
 }

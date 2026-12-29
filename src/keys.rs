@@ -68,10 +68,15 @@ fn normal(key: &str) -> (Vec<&'static str>, String) {
     }
 }
 
+/// Whether a shortcut is about this mod: it works inside it, or runs it.
+pub fn belongs(id: &str, key: &Key) -> bool {
+    let within = key.section.strip_prefix("mod:").and_then(|rest| rest.split(" > ").next());
+    within == Some(id) || runs(&key.action, id)
+}
+
 /// Why Curator will not add a suggested shortcut for this mod, or None if it is free.
 pub fn refusal(bound: &Value, id: &str, key: &Key) -> Option<String> {
-    let within = |section: &str| section.strip_prefix("mod:").map(|rest| rest.split(" > ").next() == Some(id));
-    if within(&key.section) != Some(true) && !runs(&key.action, id) {
+    if !belongs(id, key) {
         return Some(format!("it does not run {id}"));
     }
     let pressed = normal(&key.key);
